@@ -1,4 +1,4 @@
-**Flash Decompiler — G-Code Converter for FlashPrint 5
+*Flash Decompiler — G-Code Converter for FlashPrint 5*
 ​​
 ​Flash Decompiler is a simple, lightweight Windows 10/11 utility with just one Convert button. It converts .gcode files created in modern slicers (Flash Studio Desktop, OrcaSlicer, etc.) into a format that the older FlashPrint 5 software can properly preview and print.
 ​No installation, Python, or extra libraries are required — just download and run.
@@ -12,7 +12,7 @@ Key Features
 Supported Printers
 ​Designed for FlashForge Adventurer 5M (220 × 220 mm build plate). Also compatible with Adventurer 5M Pro and other FlashForge printers with the same build plate size.
 ​
-**Download & Usage
+*Download & Usage*
 ​1. Download FlashDecompiler.exe from the Releases section.
 ​2. Launch the program, drag your .gcode file into the window, and click Convert.
 ​3. Open the converted file in FlashPrint 5 and print as usual.
@@ -34,7 +34,7 @@ Flash Decompiler — это простая и лёгкая утилита для
 ​
 Создано для FlashForge Adventurer 5M (стол 220 × 220 мм). Подходит также для Adventurer 5M Pro и других принтеров FlashForge с аналогичным размером рабочей области.
 ​
-**Скачивание и запуск
+*Скачивание и запуск*
 ​1. Скачайте готовый FlashDecompiler.exe в разделе Releases.
 ​2. Запустите программу, перетащите файл .gcode в окно и нажмите Конвертировать.
 ​3. Откройте обновлённый файл в FlashPrint 5 и отправляйте на печать.
