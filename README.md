@@ -37,12 +37,7 @@ Designed for **FlashForge Adventurer 5M** (`220 × 220 mm` build plate). Also co
 *(You can also build the `.exe` yourself from the `sources/` folder by running `build.bat` on any Windows 10/11 PC.)*
 
 ---
-
-## License
-
-MIT License
-
----
+<img width="2720" height="1530" alt="FlashDecompiler-Sotware" src="https://github.com/user-attachments/assets/ce952855-0113-481c-b37f-60ebd0dba8fb" />
 ---
 
 # RU
@@ -83,8 +78,4 @@ MIT License
 
 *(При желании `.exe` можно собрать самостоятельно из папки `sources/`, просто запустив `build.bat` на любом ПК с Windows 10/11.)*
 
----
 
-## Лицензия
-
-MIT License
