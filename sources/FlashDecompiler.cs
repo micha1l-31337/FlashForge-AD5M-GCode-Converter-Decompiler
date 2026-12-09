@@ -1,6 +1,6 @@
 /*
  * ============================================================================
- * Flash Decompiler — G-Code Converter (Flash Studio Desktop -> FlashPrint 5) v1.3
+ * Flash Decompiler — G-Code Converter (Flash Studio Desktop -> FlashPrint 5) v1.5
  * ============================================================================
  *
  * PURPOSE:
@@ -16,11 +16,12 @@
  *     the same 220 x 220 mm centered coordinate system (e.g., Adventurer 5M Pro).
  *
  * WHAT IT DOES:
- *   1. Startup Purge Line Boundary Fix:
+ *   1. Startup Purge Line Boundary Fix (Configurable in Settings):
  *      Isolates ONLY the startup G-code block (skipping CONFIG_BLOCK and
  *      THUMBNAIL_BLOCK, stopping at ;LAYER_CHANGE or ; filament start gcode).
- *      Shifts G0/G1 X/Y coordinates outside the safe zone (-108..+108 mm)
- *      inward by 5.0 mm (clamped to +/-105.0 mm) while preserving pass spacing.
+ *      Shifts G0/G1 X/Y coordinates exceeding the configured safe boundary
+ *      inward by a user-defined offset (default 10.0 mm -> +/-100.0 mm) while
+ *      preserving pass spacing and leaving model geometry untouched.
  *   2. Relative to Absolute Extrusion Conversion (M83 -> M82):
  *      FlashPrint 5 ignores M83 (relative extrusion) and interprets E values
  *      as absolute, causing missing lines, distorted preview, and wrong
@@ -30,27 +31,33 @@
  *   3. Number Normalization:
  *      Adds leading zeros to shorthand decimals (e.g., .8 -> 0.8, -.8 -> -0.8)
  *      in G0-G3 movement commands for maximum compatibility with FlashPrint 5.
- *   4. Data Safety:
- *      Preserves UTF-8 encoding, original line endings (LF/CRLF), comments,
- *      configuration blocks, and thumbnails. Uses atomic file replacement.
+ *   4. Settings & Language Persistence:
+ *      Saves user preferences (UI language, enable/disable purge shift, and
+ *      shift distance) in the Windows Registry under
+ *      HKEY_CURRENT_USER\Software\FlashDecompiler.
  *
  * USAGE:
- *   - Quick Mode: Drag and drop a .gcode file directly onto FlashDecompiler.exe.
+ *   - Quick Mode: Drag and drop a .gcode file directly onto FlashDecompiler.exe
+ *     (converts immediately without opening GUI, plays system sound, shows result,
+ *     and exits automatically on OK).
  *   - GUI Mode: Double-click FlashDecompiler.exe, drop a .gcode file into the
  *     drop zone (or click to browse), and press Convert.
  *
  * COMPATIBILITY:
  *   Built for Windows 10 / 11 using standard .NET Framework 4.x (C# 5 / csc.exe).
- *   Zero external dependencies. Automatically detects system language (RU / EN).
+ *   Zero external dependencies. Supports automatic OS language detection and
+ *   manual switching between English and Russian.
  * ============================================================================
  */
 
+using Microsoft.Win32;
 using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.IO;
+using System.Media;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -58,6 +65,7 @@ using System.Windows.Forms;
 
 namespace FlashDecompiler
 {
+    // Holds per-file conversion metrics displayed in the diagnostic summary dialog
     internal struct ConversionStats
     {
         public int PurgeLinesFixed;
@@ -66,19 +74,130 @@ namespace FlashDecompiler
         public int TotalModifiedLines;
     }
 
+    // ========================================================================
+    // User Settings stored in HKEY_CURRENT_USER\Software\FlashDecompiler
+    // ========================================================================
+    internal class AppSettings
+    {
+        private const string RegistryPath = @"Software\FlashDecompiler";
+        private const string KeyEnablePurgeFix = "EnablePurgeFix";
+        private const string KeyPurgeShiftMm = "PurgeShiftMm";
+        private const string KeyLanguage = "Language";
+
+        public bool EnablePurgeFix;
+        public decimal PurgeShiftMm;
+        public string Language; // "ru", "en", or empty (auto-detect OS locale)
+
+        // Initializes settings with default values
+        public AppSettings()
+        {
+            EnablePurgeFix = true;
+            PurgeShiftMm = 10.0m; // Default 10 mm inward shift (-110 -> -100 mm)
+            Language = string.Empty;
+        }
+
+        // Resolves whether Russian UI should be active based on saved preference or OS UI culture
+        public bool ResolveIsRussian()
+        {
+            if (string.Equals(Language, "ru", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            if (string.Equals(Language, "en", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+            return CultureInfo.CurrentUICulture.TwoLetterISOLanguageName.Equals("ru", StringComparison.OrdinalIgnoreCase);
+        }
+
+        // Loads user settings from the current user's Windows Registry key
+        public static AppSettings Load()
+        {
+            AppSettings settings = new AppSettings();
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(RegistryPath, false))
+                {
+                    if (key != null)
+                    {
+                        object enableObj = key.GetValue(KeyEnablePurgeFix);
+                        if (enableObj != null)
+                        {
+                            int enableInt;
+                            if (int.TryParse(enableObj.ToString(), out enableInt))
+                            {
+                                settings.EnablePurgeFix = (enableInt != 0);
+                            }
+                        }
+
+                        object shiftObj = key.GetValue(KeyPurgeShiftMm);
+                        if (shiftObj != null)
+                        {
+                            decimal parsedShift;
+                            if (decimal.TryParse(shiftObj.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out parsedShift))
+                            {
+                                if (parsedShift >= 0.0m && parsedShift <= 30.0m)
+                                {
+                                    settings.PurgeShiftMm = parsedShift;
+                                }
+                            }
+                        }
+
+                        object langObj = key.GetValue(KeyLanguage);
+                        if (langObj != null)
+                        {
+                            string langStr = langObj.ToString().Trim().ToLowerInvariant();
+                            if (langStr == "ru" || langStr == "en")
+                            {
+                                settings.Language = langStr;
+                            }
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // Fall back to defaults if registry access fails
+            }
+            return settings;
+        }
+
+        // Persists current user settings to the Windows Registry
+        public void Save()
+        {
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.CreateSubKey(RegistryPath))
+                {
+                    if (key != null)
+                    {
+                        key.SetValue(KeyEnablePurgeFix, EnablePurgeFix ? 1 : 0, RegistryValueKind.DWord);
+                        key.SetValue(KeyPurgeShiftMm, PurgeShiftMm.ToString("0.##", CultureInfo.InvariantCulture), RegistryValueKind.String);
+                        if (!string.IsNullOrEmpty(Language))
+                        {
+                            key.SetValue(KeyLanguage, Language, RegistryValueKind.String);
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore registry write errors gracefully
+            }
+        }
+    }
+
     static class Program
     {
-        // Purge line boundary settings
-        private const decimal SafeLimit = 108.0m;             // Safe bed boundary (-108..108 mm)
-        private const decimal ShiftAmount = 5.0m;             // Inward shift distance (mm)
-        private const decimal MaxAllowed = 105.0m;            // Hard clamp after shift (mm)
+        // Bed geometry constant (FlashForge Adventurer 5M: -110..+110 mm)
+        private const decimal BedHalfSize = 110.0m;
         private static readonly bool OverwriteOriginal = true; // true = atomic overwrite, false = save as _fixed
 
-        // System UI language detection (Russian if OS is Russian, English for all other locales)
-        public static readonly bool IsRussian =
+        // Active UI language flag (loaded from Registry or auto-detected from OS locale)
+        public static bool IsRussian =
             CultureInfo.CurrentUICulture.TwoLetterISOLanguageName.Equals("ru", StringComparison.OrdinalIgnoreCase);
 
-        // Compiled regular expressions
+        // Compiled regular expressions for G-code parsing
         private static readonly Regex M83Regex = new Regex(@"^(\s*)M83(?=\s|$)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private static readonly Regex M82Regex = new Regex(@"^\s*M82(?=\s|$)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private static readonly Regex G92Regex = new Regex(@"^\s*G92(?=\s|$)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -89,29 +208,37 @@ namespace FlashDecompiler
         private static readonly Regex EParamRegex = new Regex(@"(?<![A-Za-z])([E])([+-]?(?:\d+\.?\d*|\.\d+))", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private static readonly Regex LeadingDotRegex = new Regex(@"(?<![A-Za-z])([XYZIJRF])([+-]?)(\.\d+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+        // Application entry point: loads saved language and runs headless conversion or opens the GUI
         [STAThread]
         static void Main(string[] args)
         {
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
 
-            // If launched with a file argument (Drag-and-Drop onto EXE/shortcut), run headless and show MessageBox
+            // Apply saved or system-detected UI language
+            AppSettings initialSettings = AppSettings.Load();
+            IsRussian = initialSettings.ResolveIsRussian();
+
+            // Headless / Shortcut Drag-and-Drop Mode:
+            // Convert immediately, play system sound, show diagnostic MessageBox, and exit automatically.
             if (args != null && args.Length > 0)
             {
-                RunSingleFileWithMessageBox(args[0]);
+                RunSingleFileWithMessageBox(args[0], true);
                 return;
             }
 
-            // If launched by double-click without arguments, open the GUI window
+            // GUI Mode: open the main window
             Application.Run(new MainForm());
         }
 
-        public static void RunSingleFileWithMessageBox(string filePath)
+        // Validates the input file path, runs G-code conversion, plays a notification sound, and shows a result dialog
+        public static void RunSingleFileWithMessageBox(string filePath, bool playSound)
         {
             if (string.IsNullOrEmpty(filePath) ||
                 !File.Exists(filePath) ||
                 !string.Equals(Path.GetExtension(filePath), ".gcode", StringComparison.OrdinalIgnoreCase))
             {
+                if (playSound) SystemSounds.Hand.Play();
                 MessageBox.Show(
                     Strings.MsgInvalidFile,
                     Strings.TitleError,
@@ -122,10 +249,12 @@ namespace FlashDecompiler
 
             try
             {
-                ConversionStats stats = ProcessGCodeFile(filePath);
+                AppSettings settings = AppSettings.Load();
+                ConversionStats stats = ProcessGCodeFile(filePath, settings);
 
                 if (stats.TotalModifiedLines > 0)
                 {
+                    if (playSound) SystemSounds.Asterisk.Play();
                     MessageBox.Show(
                         string.Format(Strings.MsgSuccessFormat, stats.PurgeLinesFixed, stats.ExtrusionLinesConverted, stats.TotalModifiedLines),
                         Strings.TitleDone,
@@ -134,6 +263,7 @@ namespace FlashDecompiler
                 }
                 else
                 {
+                    if (playSound) SystemSounds.Asterisk.Play();
                     MessageBox.Show(
                         Strings.MsgNoChanges,
                         Strings.TitleNoChanges,
@@ -143,6 +273,7 @@ namespace FlashDecompiler
             }
             catch (Exception)
             {
+                if (playSound) SystemSounds.Hand.Play();
                 MessageBox.Show(
                     string.Format(Strings.MsgAccessErrorFormat, Path.GetFileName(filePath)),
                     Strings.TitleError,
@@ -151,7 +282,8 @@ namespace FlashDecompiler
             }
         }
 
-        public static ConversionStats ProcessGCodeFile(string filePath)
+        // Streams a .gcode file line by line, applies startup/extrusion conversions, and atomically writes the result
+        public static ConversionStats ProcessGCodeFile(string filePath, AppSettings settings)
         {
             string directory = Path.GetDirectoryName(filePath);
             string tempPath = Path.Combine(directory, Path.GetFileName(filePath) + ".tmp_conv_" + Guid.NewGuid().ToString("N"));
@@ -219,6 +351,7 @@ namespace FlashDecompiler
                             if (TryConvertLine(
                                 lineText,
                                 inStartupBlock,
+                                settings,
                                 ref isRelativeExtrusion,
                                 ref currentE,
                                 out newLineText,
@@ -290,9 +423,11 @@ namespace FlashDecompiler
             return stats;
         }
 
+        // Analyzes and converts a single executable G-code line (M83->M82, purge line shift, and decimal normalization)
         private static bool TryConvertLine(
             string line,
             bool inStartupBlock,
+            AppSettings settings,
             ref bool isRelativeExtrusion,
             ref decimal currentE,
             out string resultLine,
@@ -350,9 +485,13 @@ namespace FlashDecompiler
 
             bool lineModified = false;
 
-            // 4a. Startup Purge Line X/Y boundary fix (ONLY in startup block, ONLY G0/G1)
-            if (inStartupBlock && G01Regex.IsMatch(codePart))
+            // 4a. Startup Purge Line X/Y boundary fix (ONLY in startup block, ONLY G0/G1, ONLY if enabled)
+            if (settings.EnablePurgeFix && settings.PurgeShiftMm > 0m && inStartupBlock && G01Regex.IsMatch(codePart))
             {
+                decimal shiftAmount = settings.PurgeShiftMm;
+                decimal maxAllowed = BedHalfSize - shiftAmount;
+                if (maxAllowed < 50.0m) maxAllowed = 50.0m;
+
                 bool localPurgeChanged = false;
                 codePart = XYCoordRegex.Replace(codePart, delegate(Match m)
                 {
@@ -365,18 +504,19 @@ namespace FlashDecompiler
                         return m.Value;
                     }
 
-                    if (Math.Abs(val) > SafeLimit)
+                    // Trigger shift whenever the coordinate exceeds the configured safe limit (maxAllowed)
+                    if (Math.Abs(val) > maxAllowed)
                     {
                         decimal newVal;
                         if (val > 0m)
                         {
-                            newVal = val - ShiftAmount;
-                            if (newVal > MaxAllowed) newVal = MaxAllowed;
+                            newVal = val - shiftAmount;
+                            if (newVal > maxAllowed) newVal = maxAllowed;
                         }
                         else
                         {
-                            newVal = val + ShiftAmount;
-                            if (newVal < -MaxAllowed) newVal = -MaxAllowed;
+                            newVal = val + shiftAmount;
+                            if (newVal < -maxAllowed) newVal = -maxAllowed;
                         }
 
                         localPurgeChanged = true;
@@ -519,25 +659,33 @@ namespace FlashDecompiler
     }
 
     // ========================================================================
-    // Main GUI Window (Drop Zone + Convert Button + Help (?) Menu)
+    // Main GUI Window (Language, Settings & Help Menus + Drop Zone + Convert)
     // ========================================================================
     internal class MainForm : Form
     {
+        private ToolStripMenuItem languageMenuItem;
+        private ToolStripMenuItem langEnItem;
+        private ToolStripMenuItem langRuItem;
+        private ToolStripMenuItem settingsMenuItem;
+        private ToolStripMenuItem helpMenuItem;
+
         private Panel dropPanel;
         private Label dropLabel;
         private Button convertButton;
         private string selectedFilePath;
         private bool isDragHover;
 
+        // Constructs the main application window and applies system icon and localization
         public MainForm()
         {
             InitializeUI();
             TryApplySystemPrinterIcon();
+            ApplyLanguage();
         }
 
+        // Creates and lays out all controls, menus, and event handlers of the main window
         private void InitializeUI()
         {
-            this.Text = Strings.AppTitle;
             this.ClientSize = new Size(480, 320);
             this.FormBorderStyle = FormBorderStyle.FixedSingle;
             this.MaximizeBox = false;
@@ -545,10 +693,40 @@ namespace FlashDecompiler
             this.Font = new Font("Segoe UI", 9.5F, FontStyle.Regular);
             this.BackColor = Color.FromArgb(245, 246, 248);
 
-            // Top MenuStrip with "Help (?)"
+            // Top MenuStrip: Language | Settings (Настройки) | Help (?) (Помощь (?))
             MenuStrip menuStrip = new MenuStrip();
             menuStrip.BackColor = Color.White;
-            ToolStripMenuItem helpMenuItem = new ToolStripMenuItem("Help (?)");
+
+            // 1. Language dropdown (label always stays "Language")
+            languageMenuItem = new ToolStripMenuItem("Language");
+
+            langEnItem = new ToolStripMenuItem("English");
+            langEnItem.Click += delegate(object sender, EventArgs e)
+            {
+                SwitchLanguage(false);
+            };
+
+            langRuItem = new ToolStripMenuItem("Русский");
+            langRuItem.Click += delegate(object sender, EventArgs e)
+            {
+                SwitchLanguage(true);
+            };
+
+            languageMenuItem.DropDownItems.Add(langEnItem);
+            languageMenuItem.DropDownItems.Add(langRuItem);
+
+            // 2. Settings menu item
+            settingsMenuItem = new ToolStripMenuItem();
+            settingsMenuItem.Click += delegate(object sender, EventArgs e)
+            {
+                using (SettingsForm settingsForm = new SettingsForm(this.Icon))
+                {
+                    settingsForm.ShowDialog(this);
+                }
+            };
+
+            // 3. Help (?) menu item
+            helpMenuItem = new ToolStripMenuItem();
             helpMenuItem.Click += delegate(object sender, EventArgs e)
             {
                 using (HelpForm helpForm = new HelpForm(this.Icon))
@@ -556,6 +734,9 @@ namespace FlashDecompiler
                     helpForm.ShowDialog(this);
                 }
             };
+
+            menuStrip.Items.Add(languageMenuItem);
+            menuStrip.Items.Add(settingsMenuItem);
             menuStrip.Items.Add(helpMenuItem);
             this.MainMenuStrip = menuStrip;
             this.Controls.Add(menuStrip);
@@ -578,7 +759,6 @@ namespace FlashDecompiler
             dropLabel.TextAlign = ContentAlignment.MiddleCenter;
             dropLabel.Font = new Font("Segoe UI", 10.5F, FontStyle.Regular);
             dropLabel.ForeColor = Color.FromArgb(70, 75, 85);
-            dropLabel.Text = Strings.DropZonePrompt;
             dropLabel.Padding = new Padding(16);
             dropLabel.Click += DropPanel_Click;
 
@@ -589,7 +769,6 @@ namespace FlashDecompiler
             convertButton = new Button();
             convertButton.Location = new Point(20, 238);
             convertButton.Size = new Size(440, 58);
-            convertButton.Text = Strings.BtnConvert;
             convertButton.Font = new Font("Segoe UI", 12F, FontStyle.Bold);
             convertButton.BackColor = Color.FromArgb(0, 120, 215);
             convertButton.ForeColor = Color.White;
@@ -602,6 +781,40 @@ namespace FlashDecompiler
             this.Controls.Add(convertButton);
         }
 
+        // Switches active UI language, persists the selection to Registry, and refreshes the window
+        private void SwitchLanguage(bool russian)
+        {
+            Program.IsRussian = russian;
+            AppSettings settings = AppSettings.Load();
+            settings.Language = russian ? "ru" : "en";
+            settings.Save();
+            ApplyLanguage();
+        }
+
+        // Updates all visible text elements on the main window to match the currently active language
+        private void ApplyLanguage()
+        {
+            this.Text = Strings.AppTitle;
+            settingsMenuItem.Text = Strings.MenuSettings;
+            helpMenuItem.Text = Strings.MenuHelp;
+            convertButton.Text = Strings.BtnConvert;
+
+            langEnItem.Checked = !Program.IsRussian;
+            langRuItem.Checked = Program.IsRussian;
+
+            if (string.IsNullOrEmpty(selectedFilePath))
+            {
+                dropLabel.ForeColor = Color.FromArgb(70, 75, 85);
+                dropLabel.Text = Strings.DropZonePrompt;
+            }
+            else
+            {
+                dropLabel.ForeColor = Color.FromArgb(25, 30, 35);
+                dropLabel.Text = string.Format("{0}\n\n{1}", Strings.DropZoneSelectedPrefix, Path.GetFileName(selectedFilePath));
+            }
+        }
+
+        // Loads and assigns the standard Windows printer stock icon to the window title bar
         private void TryApplySystemPrinterIcon()
         {
             Icon printerIcon = SystemIconHelper.GetPrinterIcon();
@@ -611,6 +824,7 @@ namespace FlashDecompiler
             }
         }
 
+        // Draws the dashed border around the drag-and-drop panel based on hover and selection state
         private void DropPanel_Paint(object sender, PaintEventArgs e)
         {
             Color borderColor = isDragHover
@@ -625,6 +839,7 @@ namespace FlashDecompiler
             }
         }
 
+        // Highlights the drop zone when a file is dragged over it
         private void DropPanel_DragEnter(object sender, DragEventArgs e)
         {
             if (e.Data.GetDataPresent(DataFormats.FileDrop))
@@ -642,6 +857,7 @@ namespace FlashDecompiler
             e.Effect = DragDropEffects.None;
         }
 
+        // Restores the drop zone appearance when a dragged file leaves the panel
         private void DropPanel_DragLeave(object sender, EventArgs e)
         {
             isDragHover = false;
@@ -649,6 +865,7 @@ namespace FlashDecompiler
             dropPanel.Invalidate();
         }
 
+        // Accepts the dropped file and passes it to SetSelectedFile
         private void DropPanel_DragDrop(object sender, DragEventArgs e)
         {
             isDragHover = false;
@@ -661,11 +878,12 @@ namespace FlashDecompiler
             }
         }
 
+        // Opens a standard file browser dialog when the user clicks the drop zone
         private void DropPanel_Click(object sender, EventArgs e)
         {
             using (OpenFileDialog ofd = new OpenFileDialog())
             {
-                ofd.Filter = "G-Code files (*.gcode)|*.gcode|All files (*.*)|*.*";
+                ofd.Filter = Strings.OpenDialogFilter;
                 ofd.Title = Strings.OpenDialogTitle;
                 if (ofd.ShowDialog(this) == DialogResult.OK)
                 {
@@ -674,10 +892,12 @@ namespace FlashDecompiler
             }
         }
 
+        // Validates that the selected path is an existing .gcode file and enables the Convert button
         private void SetSelectedFile(string path)
         {
             if (!File.Exists(path) || !string.Equals(Path.GetExtension(path), ".gcode", StringComparison.OrdinalIgnoreCase))
             {
+                SystemSounds.Hand.Play();
                 MessageBox.Show(Strings.MsgInvalidFile, Strings.TitleError, MessageBoxButtons.OK, MessageBoxIcon.Error);
                 dropPanel.Invalidate();
                 return;
@@ -690,6 +910,7 @@ namespace FlashDecompiler
             dropPanel.Invalidate();
         }
 
+        // Runs conversion on the currently selected file when the Convert button is clicked
         private void ConvertButton_Click(object sender, EventArgs e)
         {
             if (string.IsNullOrEmpty(selectedFilePath))
@@ -697,7 +918,153 @@ namespace FlashDecompiler
                 return;
             }
 
-            Program.RunSingleFileWithMessageBox(selectedFilePath);
+            Program.RunSingleFileWithMessageBox(selectedFilePath, true);
+        }
+    }
+
+    // ========================================================================
+    // Settings Dialog (Bilingual, Persisted to HKCU Registry)
+    // ========================================================================
+    internal class SettingsForm : Form
+    {
+        private CheckBox chkEnablePurgeFix;
+        private NumericUpDown numShiftMm;
+        private Label lblShiftHint;
+        private AppSettings settings;
+
+        // Initializes the Settings dialog with current persisted preferences
+        public SettingsForm(Icon parentIcon)
+        {
+            settings = AppSettings.Load();
+            InitializeUI(parentIcon);
+        }
+
+        // Builds the controls for toggling and adjusting the startup purge line shift
+        private void InitializeUI(Icon parentIcon)
+        {
+            this.Text = Strings.SettingsWindowTitle;
+            this.ClientSize = new Size(440, 200);
+            this.FormBorderStyle = FormBorderStyle.FixedDialog;
+            this.MaximizeBox = false;
+            this.MinimizeBox = false;
+            this.StartPosition = FormStartPosition.CenterParent;
+            this.Font = new Font("Segoe UI", 9.5F, FontStyle.Regular);
+            this.BackColor = Color.FromArgb(245, 246, 248);
+            if (parentIcon != null)
+            {
+                this.Icon = parentIcon;
+            }
+
+            ToolTip toolTip = new ToolTip();
+            toolTip.AutoPopDelay = 12000;
+            toolTip.InitialDelay = 200;
+
+            // Checkbox: Enable startup purge line shift
+            chkEnablePurgeFix = new CheckBox();
+            chkEnablePurgeFix.Text = Strings.SettingsEnablePurgeFix;
+            chkEnablePurgeFix.Location = new Point(20, 22);
+            chkEnablePurgeFix.Size = new Size(360, 24);
+            chkEnablePurgeFix.Checked = settings.EnablePurgeFix;
+            chkEnablePurgeFix.CheckedChanged += delegate(object sender, EventArgs e)
+            {
+                numShiftMm.Enabled = chkEnablePurgeFix.Checked;
+            };
+            this.Controls.Add(chkEnablePurgeFix);
+
+            // Question mark (?) info button next to checkbox
+            Button btnInfo = new Button();
+            btnInfo.Text = "?";
+            btnInfo.Font = new Font("Segoe UI", 9F, FontStyle.Bold);
+            btnInfo.Size = new Size(26, 26);
+            btnInfo.Location = new Point(392, 20);
+            btnInfo.Cursor = Cursors.Help;
+            toolTip.SetToolTip(btnInfo, Strings.SettingsPurgeTooltip);
+            btnInfo.Click += delegate(object sender, EventArgs e)
+            {
+                MessageBox.Show(
+                    Strings.SettingsPurgeTooltip,
+                    Strings.SettingsWindowTitle,
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+            };
+            this.Controls.Add(btnInfo);
+
+            // Shift distance label
+            Label lblShift = new Label();
+            lblShift.Text = Strings.SettingsShiftLabel;
+            lblShift.Location = new Point(20, 66);
+            lblShift.Size = new Size(290, 24);
+            lblShift.TextAlign = ContentAlignment.MiddleLeft;
+            this.Controls.Add(lblShift);
+
+            // NumericUpDown for shift distance (mm)
+            numShiftMm = new NumericUpDown();
+            numShiftMm.Location = new Point(318, 65);
+            numShiftMm.Size = new Size(100, 26);
+            numShiftMm.DecimalPlaces = 1;
+            numShiftMm.Increment = 0.5m;
+            numShiftMm.Minimum = 0.0m;
+            numShiftMm.Maximum = 30.0m;
+            numShiftMm.Value = settings.PurgeShiftMm;
+            numShiftMm.Enabled = settings.EnablePurgeFix;
+            numShiftMm.ValueChanged += delegate(object sender, EventArgs e)
+            {
+                UpdateHintLabel();
+            };
+            this.Controls.Add(numShiftMm);
+
+            // Dynamic preview hint (e.g., -110 mm -> -100.0 mm)
+            lblShiftHint = new Label();
+            lblShiftHint.Location = new Point(20, 100);
+            lblShiftHint.Size = new Size(400, 32);
+            lblShiftHint.ForeColor = Color.FromArgb(90, 95, 105);
+            lblShiftHint.Font = new Font("Segoe UI", 8.5F, FontStyle.Regular);
+            this.Controls.Add(lblShiftHint);
+            UpdateHintLabel();
+
+            // Save Button
+            Button btnSave = new Button();
+            btnSave.Text = Strings.BtnSave;
+            btnSave.Size = new Size(100, 32);
+            btnSave.Location = new Point(210, 150);
+            btnSave.BackColor = Color.FromArgb(0, 120, 215);
+            btnSave.ForeColor = Color.White;
+            btnSave.FlatStyle = FlatStyle.Flat;
+            btnSave.FlatAppearance.BorderSize = 0;
+            btnSave.Cursor = Cursors.Hand;
+            btnSave.Click += delegate(object sender, EventArgs e)
+            {
+                settings.EnablePurgeFix = chkEnablePurgeFix.Checked;
+                settings.PurgeShiftMm = numShiftMm.Value;
+                settings.Save();
+                this.DialogResult = DialogResult.OK;
+                this.Close();
+            };
+            this.Controls.Add(btnSave);
+
+            // Cancel Button
+            Button btnCancel = new Button();
+            btnCancel.Text = Strings.BtnCancel;
+            btnCancel.Size = new Size(100, 32);
+            btnCancel.Location = new Point(318, 150);
+            btnCancel.Click += delegate(object sender, EventArgs e)
+            {
+                this.DialogResult = DialogResult.Cancel;
+                this.Close();
+            };
+            this.Controls.Add(btnCancel);
+
+            this.AcceptButton = btnSave;
+            this.CancelButton = btnCancel;
+        }
+
+        // Updates the dynamic hint showing the resulting boundary coordinate after applying the shift
+        private void UpdateHintLabel()
+        {
+            decimal resultingCoord = 110.0m - numShiftMm.Value;
+            lblShiftHint.Text = string.Format(
+                Strings.SettingsShiftHintFormat,
+                resultingCoord.ToString("0.#", CultureInfo.InvariantCulture));
         }
     }
 
@@ -708,12 +1075,13 @@ namespace FlashDecompiler
     {
         private WebBrowser browser;
         private Button langToggleButton;
+        private Button closeButton;
         private bool showRussian;
 
+        // Initializes the embedded Help window in the active UI language
         public HelpForm(Icon parentIcon)
         {
             showRussian = Program.IsRussian;
-            this.Text = Strings.HelpWindowTitle;
             this.ClientSize = new Size(640, 560);
             this.MinimumSize = new Size(480, 400);
             this.StartPosition = FormStartPosition.CenterParent;
@@ -742,8 +1110,7 @@ namespace FlashDecompiler
                 UpdateContent();
             };
 
-            Button closeButton = new Button();
-            closeButton.Text = "OK";
+            closeButton = new Button();
             closeButton.Size = new Size(90, 28);
             closeButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             closeButton.Location = new Point(bottomPanel.Width - 102, 9);
@@ -758,9 +1125,12 @@ namespace FlashDecompiler
             UpdateContent();
         }
 
+        // Renders the HTML documentation and updates dialog title and buttons for the selected help language
         private void UpdateContent()
         {
+            this.Text = showRussian ? "Помощь — Flash Decompiler" : "Help — Flash Decompiler";
             langToggleButton.Text = showRussian ? "Switch to English" : "На русском";
+            closeButton.Text = showRussian ? "Закрыть" : "Close";
             browser.DocumentText = showRussian ? Strings.HelpHtmlRu : Strings.HelpHtmlEn;
         }
     }
@@ -791,6 +1161,7 @@ namespace FlashDecompiler
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool DestroyIcon(IntPtr hIcon);
 
+        // Extracts and clones the standard Windows stock printer icon via Shell32 WinAPI
         public static Icon GetPrinterIcon()
         {
             try
@@ -814,10 +1185,11 @@ namespace FlashDecompiler
     }
 
     // ========================================================================
-    // Bilingual Localization Strings (Auto-selected by OS UI Language)
+    // Bilingual Localization Strings (Auto-selected or Manually Switched)
     // ========================================================================
     internal static class Strings
     {
+        // Returns the localized main window title
         public static string AppTitle
         {
             get
@@ -828,6 +1200,81 @@ namespace FlashDecompiler
             }
         }
 
+        // Returns the localized Settings menu item label
+        public static string MenuSettings
+        {
+            get { return Program.IsRussian ? "Настройки" : "Settings"; }
+        }
+
+        // Returns the localized Help menu item label with question mark
+        public static string MenuHelp
+        {
+            get { return Program.IsRussian ? "Помощь (?)" : "Help (?)"; }
+        }
+
+        // Returns the localized Settings dialog title
+        public static string SettingsWindowTitle
+        {
+            get { return Program.IsRussian ? "Настройки — Flash Decompiler" : "Settings — Flash Decompiler"; }
+        }
+
+        // Returns the localized checkbox label for enabling purge line shifting
+        public static string SettingsEnablePurgeFix
+        {
+            get
+            {
+                return Program.IsRussian
+                    ? "Сдвигать координаты за пределами стола"
+                    : "Shift out-of-bounds coordinates inward";
+            }
+        }
+
+        // Returns the localized tooltip/explanation for the purge line shift option
+        public static string SettingsPurgeTooltip
+        {
+            get
+            {
+                return Program.IsRussian
+                    ? "Эта опция нужна в основном для стартовой линии прочистки сопла (Purge Line), которую Flash Studio строит на самом краю стола (-110..+110 мм). Сдвиг применяется ТОЛЬКО к стартовому блоку и не затрагивает геометрию самой 3D-модели. Вы можете отключить эту функцию, если она вам не нужна."
+                    : "This option is mainly needed for the startup nozzle purge line placed at the bed edge (-110..+110 mm) by Flash Studio. The shift applies ONLY to the startup block and never moves your 3D model geometry. You can disable this feature if you do not need it.";
+            }
+        }
+
+        // Returns the localized label for the numeric shift distance field
+        public static string SettingsShiftLabel
+        {
+            get
+            {
+                return Program.IsRussian
+                    ? "Сдвиг стартовой линии к центру (мм):"
+                    : "Startup line inward shift (mm):";
+            }
+        }
+
+        // Returns the localized dynamic hint format string for the shift preview
+        public static string SettingsShiftHintFormat
+        {
+            get
+            {
+                return Program.IsRussian
+                    ? "Крайние координаты -110 / +110 мм будут сдвинуты до -{0} / +{0} мм.\nНастройки сохраняются в реестре Windows для текущего пользователя."
+                    : "Edge coordinates -110 / +110 mm will be shifted to -{0} / +{0} mm.\nSettings are saved in the Windows Registry for the current user.";
+            }
+        }
+
+        // Returns the localized Save button text
+        public static string BtnSave
+        {
+            get { return Program.IsRussian ? "Сохранить" : "Save"; }
+        }
+
+        // Returns the localized Cancel button text
+        public static string BtnCancel
+        {
+            get { return Program.IsRussian ? "Отмена" : "Cancel"; }
+        }
+
+        // Returns the localized placeholder text inside the drag-and-drop area
         public static string DropZonePrompt
         {
             get
@@ -838,36 +1285,54 @@ namespace FlashDecompiler
             }
         }
 
+        // Returns the localized header shown above the selected filename
         public static string DropZoneSelectedPrefix
         {
             get { return Program.IsRussian ? "Выбран файл для конвертации:" : "Selected file for conversion:"; }
         }
 
+        // Returns the localized Convert button text
         public static string BtnConvert
         {
             get { return Program.IsRussian ? "Конвертировать" : "Convert"; }
         }
 
+        // Returns the localized title for the OpenFileDialog
         public static string OpenDialogTitle
         {
             get { return Program.IsRussian ? "Выберите файл G-кода" : "Select a G-Code file"; }
         }
 
+        // Returns the localized file filter for the OpenFileDialog
+        public static string OpenDialogFilter
+        {
+            get
+            {
+                return Program.IsRussian
+                    ? "Файлы G-кода (*.gcode)|*.gcode|Все файлы (*.*)|*.*"
+                    : "G-Code files (*.gcode)|*.gcode|All files (*.*)|*.*";
+            }
+        }
+
+        // Returns the localized MessageBox title for successful conversion
         public static string TitleDone
         {
             get { return Program.IsRussian ? "Flash Decompiler — Готово" : "Flash Decompiler — Done"; }
         }
 
+        // Returns the localized MessageBox title when no changes were required
         public static string TitleNoChanges
         {
             get { return Program.IsRussian ? "Flash Decompiler — Без изменений" : "Flash Decompiler — No Changes"; }
         }
 
+        // Returns the localized MessageBox title for errors
         public static string TitleError
         {
             get { return Program.IsRussian ? "Flash Decompiler — Ошибка" : "Flash Decompiler — Error"; }
         }
 
+        // Returns the localized summary message format for successful conversion
         public static string MsgSuccessFormat
         {
             get
@@ -878,6 +1343,7 @@ namespace FlashDecompiler
             }
         }
 
+        // Returns the localized message when the file is already compatible
         public static string MsgNoChanges
         {
             get
@@ -888,6 +1354,7 @@ namespace FlashDecompiler
             }
         }
 
+        // Returns the localized error message for non-.gcode files
         public static string MsgInvalidFile
         {
             get
@@ -898,6 +1365,7 @@ namespace FlashDecompiler
             }
         }
 
+        // Returns the localized error message format for file I/O access failures
         public static string MsgAccessErrorFormat
         {
             get
@@ -908,11 +1376,7 @@ namespace FlashDecompiler
             }
         }
 
-        public static string HelpWindowTitle
-        {
-            get { return Program.IsRussian ? "Справка — Flash Decompiler" : "Help — Flash Decompiler"; }
-        }
-
+        // Embedded Russian HTML documentation
         public const string HelpHtmlRu = @"<!DOCTYPE html>
 <html><head><meta charset='utf-8'><style>
 body { font-family: 'Segoe UI', sans-serif; font-size: 13px; color: #222; line-height: 1.5; margin: 16px; }
@@ -923,36 +1387,43 @@ li { margin-bottom: 6px; }
 code { background: #f3f4f6; padding: 2px 5px; border-radius: 3px; font-family: Consolas, monospace; font-size: 12px; }
 .box { background: #f0f7ff; border-left: 3px solid #0078D7; padding: 8px 12px; margin: 10px 0; }
 </style></head><body>
-<h1>Flash Decompiler — Конвертер G-кода (v1.3)</h1>
+<h1>Flash Decompiler — Конвертер G-кода (v1.5)</h1>
 <p>Утилита преобразует файлы <code>.gcode</code>, экспортированные из <b>Flash Studio Desktop (Orca-FlashForge)</b> и других современных слайсеров, в формат, полностью совместимый с программой <b>FlashPrint 5</b>.</p>
 
 <h2>Совместимые принтеры</h2>
 <p>Разработано для <b>FlashForge Adventurer 5M</b> (рабочая область 220&times;220 мм, координаты от -110 до +110 мм). Также подходит для других принтеров FlashForge с аналогичным размером стола (например, Adventurer 5M Pro).</p>
 
-<h2>Зачем нужна конвертация и что именно исправляется</h2>
+<h2>Что именно исправляет программа</h2>
 <ul>
   <li><b>1. Ошибка выхода за пределы стола (Purge Line):</b><br>
-  Flash Studio Desktop строит стартовую линию прочистки сопла по самому краю стола (координаты <code>110</code>, <code>-110</code>, <code>-109.6</code>), из-за чего FlashPrint 5 блокирует отправку на печать. Программа находит такие координаты <b>только в стартовом блоке</b> (до начала печати модели) и аккуратно сдвигает их к центру на 5 мм (в безопасную зону <code>&plusmn;105 мм</code>), сохраняя расстояние между проходами.</li>
+  Flash Studio Desktop строит стартовую линию прочистки сопла по самому краю стола (координаты <code>110</code>, <code>-110</code>, <code>-109.6</code>), из-за чего FlashPrint 5 может блокировать отправку на печать. Программа находит такие координаты <b>только в стартовом блоке</b> (до начала печати модели) и сдвигает их к центру на заданное в меню <b>Настройки</b> расстояние (по умолчанию 10 мм &rarr; до <code>&plusmn;100 мм</code>), не затрагивая геометрию самой детали.</li>
 
   <li><b>2. Пропажа линий и неверный расход пластика (конвертация M83 &rarr; M82):</b><br>
-  Современные слайсеры используют относительную экструзию (<code>M83</code>), где каждое значение <code>E</code> означает приращение пластика на текущем шаге. Просмотрщик FlashPrint 5 игнорирует <code>M83</code> и читает все <code>E</code> как абсолютные (<code>M82</code>). Из-за этого половина линий модели и цифр на калибровочных тестах исчезает на предпросмотре, а расход показывается как 0.01 г.<br>
-  <b>Как решается:</b> Flash Decompiler заменяет <code>M83</code> на <code>M82</code> и точно пересчитывает все значения <code>E</code> по всему файлу в абсолютные координаты (с учётом всех сбросов <code>G92 E0</code>). Используется точная десятичная арифметика без накопления погрешности. Прошивка принтера полностью поддерживает режим <code>M82</code>, поэтому физическая печать остаётся идентичной на 100%.</li>
+  Современные слайсеры используют относительную экструзию (<code>M83</code>), где каждое значение <code>E</code> означает приращение пластика на текущем шаге. Просмотрщик FlashPrint 5 игнорирует <code>M83</code> и читает все <code>E</code> как абсолютные (<code>M82</code>). Flash Decompiler заменяет <code>M83</code> на <code>M82</code> и точно пересчитывает все значения <code>E</code> в абсолютные координаты (с учётом всех сбросов <code>G92 E0</code>).</li>
 
   <li><b>3. Нормализация дробных чисел:</b><br>
-  Короткая запись чисел без нуля (например, <code>E.8</code>, <code>Z.2</code>, <code>X-.439</code>) автоматически приводится к строгому виду (<code>E0.8</code>, <code>Z0.2</code>, <code>X-0.439</code>), чтобы исключить ошибки парсера FlashPrint 5.</li>
+  Короткая запись чисел без нуля (например, <code>E.8</code>, <code>Z.2</code>, <code>X-.439</code>) приводится к строгому виду (<code>E0.8</code>, <code>Z0.2</code>, <code>X-0.439</code>).</li>
+</ul>
+
+<h2>Настройки и выбор языка</h2>
+<ul>
+  <li><b>Language:</b> позволяет вручную переключить язык интерфейса (English / Русский), если системная локаль определилась некорректно. Выбор сохраняется автоматически.</li>
+  <li><b>Настройки &rarr; Сдвигать координаты за пределами стола:</b> включает или отключает смещение стартовой линии. Если функция не нужна, снимите галочку.</li>
+  <li><b>Настройки &rarr; Сдвиг стартовой линии к центру (мм):</b> задаёт глубину смещения (от 0 до 30 мм, по умолчанию 10 мм). Повторный запуск на уже обработанном файле дополнительно подожмёт линию, если новый сдвиг больше предыдущего.</li>
 </ul>
 
 <div class='box'>
-  <b>Безопасность данных:</b> Комментарии, блок настроек (<code>CONFIG_BLOCK</code>), миниатюры (<code>THUMBNAIL_BLOCK</code>), кодировка UTF-8 и переносы строк сохраняются без изменений. Перезапись файла выполняется атомарно через временный файл.
+  <b>Безопасность данных:</b> Комментарии, блок настроек (<code>CONFIG_BLOCK</code>), миниатюры (<code>THUMBNAIL_BLOCK</code>), кодировка UTF-8 и переносы строк сохраняются без изменений. Перезапись выполняется атомарно через временный файл. Все настройки хранятся в реестре Windows для текущего пользователя.
 </div>
 
 <h2>Как пользоваться</h2>
 <ul>
   <li><b>Способ 1 (окно программы):</b> перетащите файл <code>.gcode</code> в верхнее поле (или кликните по нему для выбора) и нажмите кнопку <b>Конвертировать</b>.</li>
-  <li><b>Способ 2 (быстрый):</b> перетащите файл <code>.gcode</code> мышкой прямо на значок <code>FlashDecompiler.exe</code> на рабочем столе.</li>
+  <li><b>Способ 2 (быстрый):</b> перетащите файл <code>.gcode</code> мышкой прямо на значок <code>FlashDecompiler.exe</code>. Программа сразу выполнит конвертацию без открытия главного окна, подаст системный звук, покажет отчёт и закроется после нажатия <b>OK</b>.</li>
 </ul>
 </body></html>";
 
+        // Embedded English HTML documentation
         public const string HelpHtmlEn = @"<!DOCTYPE html>
 <html><head><meta charset='utf-8'><style>
 body { font-family: 'Segoe UI', sans-serif; font-size: 13px; color: #222; line-height: 1.5; margin: 16px; }
@@ -963,33 +1434,39 @@ li { margin-bottom: 6px; }
 code { background: #f3f4f6; padding: 2px 5px; border-radius: 3px; font-family: Consolas, monospace; font-size: 12px; }
 .box { background: #f0f7ff; border-left: 3px solid #0078D7; padding: 8px 12px; margin: 10px 0; }
 </style></head><body>
-<h1>Flash Decompiler — G-Code Converter (v1.3)</h1>
+<h1>Flash Decompiler — G-Code Converter (v1.5)</h1>
 <p>This utility converts <code>.gcode</code> files exported from <b>Flash Studio Desktop (Orca-FlashForge)</b> and other modern slicers into a format fully compatible with <b>FlashPrint 5</b>.</p>
 
 <h2>Supported Printers</h2>
 <p>Designed for <b>FlashForge Adventurer 5M</b> (220&times;220 mm build plate, coordinates from -110 to +110 mm). Compatible with other FlashForge printers sharing the same build plate size (e.g., Adventurer 5M Pro).</p>
 
-<h2>Why Conversion Is Needed &amp; What It Fixes</h2>
+<h2>What This Tool Fixes</h2>
 <ul>
   <li><b>1. Out-of-Bounds Purge Line Error:</b><br>
-  Flash Studio Desktop places the startup purge line at the very edge of the bed (<code>110</code>, <code>-110</code>, <code>-109.6</code>), causing FlashPrint 5 to reject the file. This tool scans <b>only the startup block</b> (before model printing begins) and shifts out-of-bounds X/Y coordinates inward by 5 mm (clamped to <code>&plusmn;105 mm</code>), preserving pass spacing.</li>
+  Flash Studio Desktop places the startup purge line at the very edge of the bed (<code>110</code>, <code>-110</code>, <code>-109.6</code>), which can cause FlashPrint 5 to reject the file. This tool scans <b>only the startup block</b> (before model printing begins) and shifts out-of-bounds X/Y coordinates inward by the distance configured in <b>Settings</b> (default 10 mm &rarr; <code>&plusmn;100 mm</code>), leaving model geometry untouched.</li>
 
   <li><b>2. Missing Preview Lines &amp; Wrong Filament Usage (M83 &rarr; M82 Conversion):</b><br>
-  Modern slicers output relative extrusion (<code>M83</code>), where each <code>E</code> value represents an incremental step. FlashPrint 5 ignores <code>M83</code> and reads all <code>E</code> values as absolute (<code>M82</code>), causing parts of the model or calibration patterns to vanish in preview and showing ~0.01 g filament usage.<br>
-  <b>How it works:</b> Flash Decompiler replaces <code>M83</code> with <code>M82</code> and recalculates all <code>E</code> values across the entire file into exact absolute coordinates (respecting all <code>G92 E0</code> resets) using high-precision decimal math with zero drift. Printer firmware natively supports <code>M82</code>, so the physical print remains 100% identical.</li>
+  Modern slicers output relative extrusion (<code>M83</code>), where each <code>E</code> value represents an incremental step. FlashPrint 5 ignores <code>M83</code> and reads all <code>E</code> values as absolute (<code>M82</code>). Flash Decompiler replaces <code>M83</code> with <code>M82</code> and recalculates all <code>E</code> values into exact absolute coordinates (respecting all <code>G92 E0</code> resets).</li>
 
   <li><b>3. Decimal Number Normalization:</b><br>
-  Shorthand decimals without leading zeros (e.g., <code>E.8</code>, <code>Z.2</code>, <code>X-.439</code>) are normalized to strict format (<code>E0.8</code>, <code>Z0.2</code>, <code>X-0.439</code>) for full compatibility with FlashPrint 5.</li>
+  Shorthand decimals without leading zeros (e.g., <code>E.8</code>, <code>Z.2</code>, <code>X-.439</code>) are normalized to strict format (<code>E0.8</code>, <code>Z0.2</code>, <code>X-0.439</code>).</li>
+</ul>
+
+<h2>Settings &amp; Language</h2>
+<ul>
+  <li><b>Language:</b> lets you manually switch the UI language (English / Русский) at any time. Your selection is saved automatically.</li>
+  <li><b>Settings &rarr; Shift out-of-bounds coordinates inward:</b> toggles startup purge line shifting on or off. Uncheck if you do not need this adjustment.</li>
+  <li><b>Settings &rarr; Startup line inward shift (mm):</b> sets the inward shift distance (0 to 30 mm, default 10 mm). Re-running on an already converted file will shift the line further inward if the new offset is larger.</li>
 </ul>
 
 <div class='box'>
-  <b>Data Safety:</b> Comments, configuration blocks (<code>CONFIG_BLOCK</code>), thumbnails (<code>THUMBNAIL_BLOCK</code>), UTF-8 encoding, and original line endings are preserved verbatim. File replacement is performed atomically via a temporary file.
+  <b>Data Safety:</b> Comments, configuration blocks (<code>CONFIG_BLOCK</code>), thumbnails (<code>THUMBNAIL_BLOCK</code>), UTF-8 encoding, and original line endings are preserved verbatim. File replacement is performed atomically via a temporary file. All settings are stored in the Windows Registry for the current user.
 </div>
 
 <h2>How to Use</h2>
 <ul>
   <li><b>Method 1 (GUI):</b> Drag and drop a <code>.gcode</code> file into the drop zone (or click it to browse) and press <b>Convert</b>.</li>
-  <li><b>Method 2 (Quick Drag &amp; Drop):</b> Drag a <code>.gcode</code> file directly onto the <code>FlashDecompiler.exe</code> icon or shortcut on your desktop.</li>
+  <li><b>Method 2 (Quick Drag &amp; Drop):</b> Drag a <code>.gcode</code> file directly onto <code>FlashDecompiler.exe</code>. It converts immediately without opening the main window, plays a system sound, displays the summary, and closes automatically when you click <b>OK</b>.</li>
 </ul>
 </body></html>";
     }
