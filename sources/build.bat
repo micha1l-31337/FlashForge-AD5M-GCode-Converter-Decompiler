@@ -1,5 +1,5 @@
 @echo off
-REM Build script for FlashDecompiler.exe v1.4
+REM Build script for FlashDecompiler.exe v1.5
 chcp 65001 >nul
 pushd "%~dp0"
 
@@ -25,15 +25,16 @@ if exist "icon.ico" (
 
 echo Compiling FlashDecompiler.cs...
 %CSC% /nologo /target:winexe /optimize+ /codepage:65001 %ICON_ARG% /r:System.Windows.Forms.dll /r:System.Drawing.dll /out:FlashDecompiler.exe FlashDecompiler.cs
+set BUILD_ERR=%errorlevel%
 
 if "%TEMP_ICON%"=="1" (
     if exist "printer.ico" del "printer.ico"
 )
 
-if %errorlevel% equ 0 (
+if %BUILD_ERR% equ 0 (
     echo Done! FlashDecompiler.exe created successfully.
 ) else (
-    echo Compilation failed.
+    echo Compilation failed with error code %BUILD_ERR%.
 )
 
 popd

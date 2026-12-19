@@ -1,13 +1,13 @@
 /*
  * ============================================================================
- * Flash Decompiler — G-Code Converter (Flash Studio Desktop -> FlashPrint 5) v1.5
+ * Flash Decompiler — G-Code Converter (Flash Studio Desktop -> FlashPrint 5) v1.8
  * ============================================================================
  *
  * PURPOSE:
  *   This lightweight standalone Windows utility converts .gcode files exported
  *   from Flash Studio Desktop (Orca-FlashForge) into a format fully compatible
- *   with FlashPrint 5, fixing both build-plate boundary errors and missing
- *   preview/print lines caused by relative extrusion.
+ *   with FlashPrint 5, fixing build-plate boundary errors, missing preview
+ *   lines (M83 -> M82), and broken circular arcs (G2/G3 -> G1).
  *
  * TARGET HARDWARE:
  *   - Manufacturer: FlashForge
@@ -20,28 +20,19 @@
  *      Isolates ONLY the startup G-code block (skipping CONFIG_BLOCK and
  *      THUMBNAIL_BLOCK, stopping at ;LAYER_CHANGE or ; filament start gcode).
  *      Shifts G0/G1 X/Y coordinates exceeding the configured safe boundary
- *      inward by a user-defined offset (default 10.0 mm -> +/-100.0 mm) while
- *      preserving pass spacing and leaving model geometry untouched.
+ *      inward by a user-defined offset (default 10.0 mm -> +/-100.0 mm).
  *   2. Relative to Absolute Extrusion Conversion (M83 -> M82):
- *      FlashPrint 5 ignores M83 (relative extrusion) and interprets E values
- *      as absolute, causing missing lines, distorted preview, and wrong
- *      filament estimates. This tool replaces M83 with M82 and recalculates
- *      all E values across the executable G-code using high-precision decimal
- *      arithmetic, properly handling G92 E resets.
- *   3. Number Normalization:
- *      Adds leading zeros to shorthand decimals (e.g., .8 -> 0.8, -.8 -> -0.8)
- *      in G0-G3 movement commands for maximum compatibility with FlashPrint 5.
- *   4. Settings & Language Persistence:
- *      Saves user preferences (UI language, enable/disable purge shift, and
- *      shift distance) in the Windows Registry under
- *      HKEY_CURRENT_USER\Software\FlashDecompiler.
- *
- * USAGE:
- *   - Quick Mode: Drag and drop a .gcode file directly onto FlashDecompiler.exe
- *     (converts immediately without opening GUI, plays system sound, shows result,
- *     and exits automatically on OK).
- *   - GUI Mode: Double-click FlashDecompiler.exe, drop a .gcode file into the
- *     drop zone (or click to browse), and press Convert.
+ *      Replaces M83 with M82 and recalculates all E values across the executable
+ *      G-code using high-precision decimal arithmetic, handling G92 E resets.
+ *   3. Hardened Arc Linearization (G2/G3/G02/G03 -> G1, Configurable in Settings):
+ *      Converts I/J and R-format arcs into smooth ~0.35 mm G1 segments using
+ *      start-to-end radius interpolation (Klipper/Marlin method) and epsilon
+ *      guards against 360-degree flips on large-radius arcs. Simplifies spiral
+ *      Z-hops to vertical G1 Z moves and comments out G17 plane commands.
+ *   4. Number Normalization:
+ *      Adds leading zeros to shorthand decimals (e.g., .8 -> 0.8, -.8 -> -0.8).
+ *   5. Settings & Language Persistence:
+ *      Saves user preferences in HKEY_CURRENT_USER\Software\FlashDecompiler.
  *
  * COMPATIBILITY:
  *   Built for Windows 10 / 11 using standard .NET Framework 4.x (C# 5 / csc.exe).
@@ -70,6 +61,7 @@ namespace FlashDecompiler
     {
         public int PurgeLinesFixed;
         public int ExtrusionLinesConverted;
+        public int ArcsLinearized;
         public int M83ReplacedCount;
         public int TotalModifiedLines;
     }
@@ -82,17 +74,20 @@ namespace FlashDecompiler
         private const string RegistryPath = @"Software\FlashDecompiler";
         private const string KeyEnablePurgeFix = "EnablePurgeFix";
         private const string KeyPurgeShiftMm = "PurgeShiftMm";
+        private const string KeyEnableArcFix = "EnableArcFix";
         private const string KeyLanguage = "Language";
 
         public bool EnablePurgeFix;
         public decimal PurgeShiftMm;
+        public bool EnableArcFix;
         public string Language; // "ru", "en", or empty (auto-detect OS locale)
 
-        // Initializes settings with default values
+        // Initializes settings with default values (C# 5 compatible)
         public AppSettings()
         {
             EnablePurgeFix = true;
             PurgeShiftMm = 10.0m; // Default 10 mm inward shift (-110 -> -100 mm)
+            EnableArcFix = true;  // Default enabled: convert G2/G3 arcs to G1 segments
             Language = string.Empty;
         }
 
@@ -127,6 +122,16 @@ namespace FlashDecompiler
                             if (int.TryParse(enableObj.ToString(), out enableInt))
                             {
                                 settings.EnablePurgeFix = (enableInt != 0);
+                            }
+                        }
+
+                        object arcObj = key.GetValue(KeyEnableArcFix);
+                        if (arcObj != null)
+                        {
+                            int arcInt;
+                            if (int.TryParse(arcObj.ToString(), out arcInt))
+                            {
+                                settings.EnableArcFix = (arcInt != 0);
                             }
                         }
 
@@ -172,6 +177,7 @@ namespace FlashDecompiler
                     if (key != null)
                     {
                         key.SetValue(KeyEnablePurgeFix, EnablePurgeFix ? 1 : 0, RegistryValueKind.DWord);
+                        key.SetValue(KeyEnableArcFix, EnableArcFix ? 1 : 0, RegistryValueKind.DWord);
                         key.SetValue(KeyPurgeShiftMm, PurgeShiftMm.ToString("0.##", CultureInfo.InvariantCulture), RegistryValueKind.String);
                         if (!string.IsNullOrEmpty(Language))
                         {
@@ -189,23 +195,27 @@ namespace FlashDecompiler
 
     static class Program
     {
-        // Bed geometry constant (FlashForge Adventurer 5M: -110..+110 mm)
+        // Bed geometry and arc approximation constants
         private const decimal BedHalfSize = 110.0m;
+        private const double ArcSegmentLengthMm = 0.35;
         private static readonly bool OverwriteOriginal = true; // true = atomic overwrite, false = save as _fixed
 
         // Active UI language flag (loaded from Registry or auto-detected from OS locale)
         public static bool IsRussian =
             CultureInfo.CurrentUICulture.TwoLetterISOLanguageName.Equals("ru", StringComparison.OrdinalIgnoreCase);
 
-        // Compiled regular expressions for G-code parsing
+        // Compiled regular expressions for G-code parsing (supports G0/G00, G1/G01, G2/G02, G3/G03)
         private static readonly Regex M83Regex = new Regex(@"^(\s*)M83(?=\s|$)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private static readonly Regex M82Regex = new Regex(@"^\s*M82(?=\s|$)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex G17Regex = new Regex(@"^\s*G17(?=\s|$)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private static readonly Regex G92Regex = new Regex(@"^\s*G92(?=\s|$)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-        private static readonly Regex G01Regex = new Regex(@"^\s*G[01](?=\s)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-        private static readonly Regex GMoveAnyRegex = new Regex(@"^\s*G[0-3](?=\s)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex G01Regex = new Regex(@"^\s*G0?[01](?=\s)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex G23Regex = new Regex(@"^\s*G0?([23])(?=\s)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex GMoveAnyRegex = new Regex(@"^\s*G0?[0-3](?=\s)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         private static readonly Regex XYCoordRegex = new Regex(@"(?<![A-Za-z])([XY])([+-]?(?:\d+\.?\d*|\.\d+))", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private static readonly Regex EParamRegex = new Regex(@"(?<![A-Za-z])([E])([+-]?(?:\d+\.?\d*|\.\d+))", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex ParamRegex = new Regex(@"(?<![A-Za-z])([XYZIJREF])([+-]?(?:\d+\.?\d*|\.\d+))", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private static readonly Regex LeadingDotRegex = new Regex(@"(?<![A-Za-z])([XYZIJRF])([+-]?)(\.\d+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         // Application entry point: loads saved language and runs headless conversion or opens the GUI
@@ -215,19 +225,17 @@ namespace FlashDecompiler
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
 
-            // Apply saved or system-detected UI language
             AppSettings initialSettings = AppSettings.Load();
             IsRussian = initialSettings.ResolveIsRussian();
 
-            // Headless / Shortcut Drag-and-Drop Mode:
-            // Convert immediately, play system sound, show diagnostic MessageBox, and exit automatically.
+            // Headless / Shortcut Drag-and-Drop Mode
             if (args != null && args.Length > 0)
             {
                 RunSingleFileWithMessageBox(args[0], true);
                 return;
             }
 
-            // GUI Mode: open the main window
+            // GUI Mode
             Application.Run(new MainForm());
         }
 
@@ -256,7 +264,12 @@ namespace FlashDecompiler
                 {
                     if (playSound) SystemSounds.Asterisk.Play();
                     MessageBox.Show(
-                        string.Format(Strings.MsgSuccessFormat, stats.PurgeLinesFixed, stats.ExtrusionLinesConverted, stats.TotalModifiedLines),
+                        string.Format(
+                            Strings.MsgSuccessFormat,
+                            stats.PurgeLinesFixed,
+                            stats.ExtrusionLinesConverted,
+                            stats.ArcsLinearized,
+                            stats.TotalModifiedLines),
                         Strings.TitleDone,
                         MessageBoxButtons.OK,
                         MessageBoxIcon.Information);
@@ -282,7 +295,7 @@ namespace FlashDecompiler
             }
         }
 
-        // Streams a .gcode file line by line, applies startup/extrusion conversions, and atomically writes the result
+        // Streams a .gcode file line by line, applies startup/extrusion/arc conversions, and atomically writes the result
         public static ConversionStats ProcessGCodeFile(string filePath, AppSettings settings)
         {
             string directory = Path.GetDirectoryName(filePath);
@@ -298,7 +311,11 @@ namespace FlashDecompiler
                     bool inThumbnailBlock = false;
                     bool inStartupBlock = true;
                     bool isRelativeExtrusion = false;
-                    decimal currentE = 0m;
+
+                    double curX = 0.0;
+                    double curY = 0.0;
+                    double curZ = 0.0;
+                    decimal curE = 0m;
 
                     Encoding utf8NoBom = new UTF8Encoding(false);
 
@@ -308,11 +325,9 @@ namespace FlashDecompiler
                     while (ReadRawLine(input, out lineBytes, out eolBytes))
                     {
                         string lineText = utf8NoBom.GetString(lineBytes);
-                        // Strip optional UTF-8 BOM on the first line for marker checks only
                         string cleanLine = lineText.TrimStart('\uFEFF');
                         string trimmed = cleanLine.TrimStart();
 
-                        // Track configuration block boundaries
                         if (trimmed.StartsWith("; CONFIG_BLOCK_START", StringComparison.OrdinalIgnoreCase))
                         {
                             inConfigBlock = true;
@@ -322,7 +337,6 @@ namespace FlashDecompiler
                             inConfigBlock = false;
                         }
 
-                        // Track thumbnail block boundaries
                         if (trimmed.StartsWith("; THUMBNAIL_BLOCK_START", StringComparison.OrdinalIgnoreCase))
                         {
                             inThumbnailBlock = true;
@@ -332,7 +346,6 @@ namespace FlashDecompiler
                             inThumbnailBlock = false;
                         }
 
-                        // Detect end of startup block ONLY outside config and thumbnail blocks
                         if (inStartupBlock && !inConfigBlock && !inThumbnailBlock &&
                             (trimmed.StartsWith(";LAYER_CHANGE", StringComparison.OrdinalIgnoreCase) ||
                              trimmed.StartsWith("; filament start gcode", StringComparison.OrdinalIgnoreCase)))
@@ -340,12 +353,12 @@ namespace FlashDecompiler
                             inStartupBlock = false;
                         }
 
-                        // Process executable G-code lines (non-comment, outside config and thumbnail blocks)
                         if (!inConfigBlock && !inThumbnailBlock && trimmed.Length > 0 && !trimmed.StartsWith(";"))
                         {
-                            string newLineText;
+                            List<string> replacementLines;
                             bool purgeChanged;
                             bool extrusionChanged;
+                            bool arcChanged;
                             bool m83Changed;
 
                             if (TryConvertLine(
@@ -353,21 +366,33 @@ namespace FlashDecompiler
                                 inStartupBlock,
                                 settings,
                                 ref isRelativeExtrusion,
-                                ref currentE,
-                                out newLineText,
+                                ref curX,
+                                ref curY,
+                                ref curZ,
+                                ref curE,
+                                out replacementLines,
                                 out purgeChanged,
                                 out extrusionChanged,
+                                out arcChanged,
                                 out m83Changed))
                             {
-                                byte[] newBytes = utf8NoBom.GetBytes(newLineText);
-                                output.Write(newBytes, 0, newBytes.Length);
-                                if (eolBytes.Length > 0)
+                                for (int idx = 0; idx < replacementLines.Count; idx++)
                                 {
-                                    output.Write(eolBytes, 0, eolBytes.Length);
+                                    byte[] newBytes = utf8NoBom.GetBytes(replacementLines[idx]);
+                                    output.Write(newBytes, 0, newBytes.Length);
+                                    if (eolBytes.Length > 0)
+                                    {
+                                        output.Write(eolBytes, 0, eolBytes.Length);
+                                    }
+                                    else if (idx < replacementLines.Count - 1)
+                                    {
+                                        output.WriteByte((byte)'\n');
+                                    }
                                 }
 
                                 if (purgeChanged) stats.PurgeLinesFixed++;
                                 if (extrusionChanged) stats.ExtrusionLinesConverted++;
+                                if (arcChanged) stats.ArcsLinearized++;
                                 if (m83Changed) stats.M83ReplacedCount++;
                                 stats.TotalModifiedLines++;
                                 continue;
@@ -423,61 +448,108 @@ namespace FlashDecompiler
             return stats;
         }
 
-        // Analyzes and converts a single executable G-code line (M83->M82, purge line shift, and decimal normalization)
+        // Analyzes and converts a single executable G-code line (M83->M82, G2/G3->G1, purge shift, decimal normalization)
         private static bool TryConvertLine(
             string line,
             bool inStartupBlock,
             AppSettings settings,
             ref bool isRelativeExtrusion,
-            ref decimal currentE,
-            out string resultLine,
+            ref double curX,
+            ref double curY,
+            ref double curZ,
+            ref decimal curE,
+            out List<string> outputLines,
             out bool purgeChanged,
             out bool extrusionChanged,
+            out bool arcChanged,
             out bool m83Changed)
         {
-            resultLine = line;
+            outputLines = null;
             purgeChanged = false;
             extrusionChanged = false;
+            arcChanged = false;
             m83Changed = false;
 
-            // Split code and inline comment so comments are never altered
             int commentIndex = line.IndexOf(';');
             string codePart = commentIndex >= 0 ? line.Substring(0, commentIndex) : line;
             string commentPart = commentIndex >= 0 ? line.Substring(commentIndex) : string.Empty;
 
-            // 1. Check for M83 (Switch to relative extrusion) -> Replace with M82
+            // 1. M83 -> M82 (relative to absolute extrusion)
             if (M83Regex.IsMatch(codePart))
             {
                 isRelativeExtrusion = true;
                 codePart = M83Regex.Replace(codePart, "$1M82", 1);
                 m83Changed = true;
-                resultLine = codePart + commentPart;
+                outputLines = new List<string>(1);
+                outputLines.Add(codePart + commentPart);
                 return true;
             }
 
-            // 2. Check for M82 (Explicit absolute extrusion)
+            // 2. M82 (explicit absolute extrusion)
             if (M82Regex.IsMatch(codePart))
             {
                 isRelativeExtrusion = false;
                 return false;
             }
 
-            // 3. Check for G92 (Reset extruder position, e.g., G92 E0)
+            // 3. G17 (plane selection for arcs) -> comment out when arc linearization is enabled
+            if (settings.EnableArcFix && G17Regex.IsMatch(codePart))
+            {
+                arcChanged = true;
+                outputLines = new List<string>(1);
+                outputLines.Add("; " + line);
+                return true;
+            }
+
+            // 4. G92 (position/extruder reset)
             if (G92Regex.IsMatch(codePart))
             {
-                Match eMatch = EParamRegex.Match(codePart);
-                if (eMatch.Success)
+                foreach (Match pm in ParamRegex.Matches(codePart))
                 {
-                    decimal resetVal;
-                    if (decimal.TryParse(eMatch.Groups[2].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out resetVal))
+                    string axis = pm.Groups[1].Value.ToUpperInvariant();
+                    string valStr = pm.Groups[2].Value;
+                    if (axis == "E")
                     {
-                        currentE = resetVal;
+                        decimal eVal;
+                        if (decimal.TryParse(valStr, NumberStyles.Float, CultureInfo.InvariantCulture, out eVal))
+                        {
+                            curE = eVal;
+                        }
+                    }
+                    else
+                    {
+                        double dVal;
+                        if (double.TryParse(valStr, NumberStyles.Float, CultureInfo.InvariantCulture, out dVal))
+                        {
+                            if (axis == "X") curX = dVal;
+                            else if (axis == "Y") curY = dVal;
+                            else if (axis == "Z") curZ = dVal;
+                        }
                     }
                 }
                 return false;
             }
 
-            // 4. Process G0 / G1 / G2 / G3 movement commands
+            // 5. G2 / G3 / G02 / G03 Arc Linearization (when enabled)
+            Match arcMatch = G23Regex.Match(codePart);
+            if (settings.EnableArcFix && arcMatch.Success)
+            {
+                bool isClockwise = (arcMatch.Groups[1].Value == "2");
+                outputLines = LinearizeArcCommand(
+                    codePart,
+                    commentPart,
+                    isClockwise,
+                    isRelativeExtrusion,
+                    ref curX,
+                    ref curY,
+                    ref curZ,
+                    ref curE,
+                    out extrusionChanged);
+                arcChanged = true;
+                return true;
+            }
+
+            // 6. Standard G0 / G1 (or G2/G3 if arc fix is disabled)
             if (!GMoveAnyRegex.IsMatch(codePart))
             {
                 return false;
@@ -485,7 +557,7 @@ namespace FlashDecompiler
 
             bool lineModified = false;
 
-            // 4a. Startup Purge Line X/Y boundary fix (ONLY in startup block, ONLY G0/G1, ONLY if enabled)
+            // 6a. Startup Purge Line X/Y boundary fix (ONLY in startup block, ONLY G0/G1, ONLY if enabled)
             if (settings.EnablePurgeFix && settings.PurgeShiftMm > 0m && inStartupBlock && G01Regex.IsMatch(codePart))
             {
                 decimal shiftAmount = settings.PurgeShiftMm;
@@ -504,7 +576,6 @@ namespace FlashDecompiler
                         return m.Value;
                     }
 
-                    // Trigger shift whenever the coordinate exceeds the configured safe limit (maxAllowed)
                     if (Math.Abs(val) > maxAllowed)
                     {
                         decimal newVal;
@@ -533,12 +604,12 @@ namespace FlashDecompiler
                 }
             }
 
-            // 4b. Extrusion E conversion (M83 -> M82) and leading-zero normalization for E
+            // 6b. Extrusion E conversion (M83 -> M82) and leading-zero normalization for E
             if (EParamRegex.IsMatch(codePart))
             {
                 bool localExtrusionChanged = false;
                 bool relMode = isRelativeExtrusion;
-                decimal accE = currentE;
+                decimal accE = curE;
 
                 codePart = EParamRegex.Replace(codePart, delegate(Match m)
                 {
@@ -564,7 +635,6 @@ namespace FlashDecompiler
                     else
                     {
                         accE = val;
-                        // Normalize shorthand decimals like .8 or -.8
                         if (numStr.StartsWith(".") || numStr.StartsWith("-.") || numStr.StartsWith("+."))
                         {
                             string formatted = val.ToString("0.#####", CultureInfo.InvariantCulture);
@@ -575,7 +645,7 @@ namespace FlashDecompiler
                     }
                 });
 
-                currentE = accE;
+                curE = accE;
                 if (localExtrusionChanged)
                 {
                     extrusionChanged = true;
@@ -583,7 +653,7 @@ namespace FlashDecompiler
                 }
             }
 
-            // 4c. Normalize shorthand decimals (.2 -> 0.2, -.5 -> -0.5) on X, Y, Z, I, J, R, F
+            // 6c. Normalize shorthand decimals (.2 -> 0.2, -.5 -> -0.5) on X, Y, Z, I, J, R, F
             if (LeadingDotRegex.IsMatch(codePart))
             {
                 codePart = LeadingDotRegex.Replace(codePart, delegate(Match m)
@@ -597,13 +667,239 @@ namespace FlashDecompiler
                 lineModified = true;
             }
 
+            // 6d. Update tracked X, Y, Z coordinates for subsequent arc calculations
+            foreach (Match pm in ParamRegex.Matches(codePart))
+            {
+                string axis = pm.Groups[1].Value.ToUpperInvariant();
+                if (axis == "X" || axis == "Y" || axis == "Z")
+                {
+                    double dVal;
+                    if (double.TryParse(pm.Groups[2].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out dVal))
+                    {
+                        if (axis == "X") curX = dVal;
+                        else if (axis == "Y") curY = dVal;
+                        else if (axis == "Z") curZ = dVal;
+                    }
+                }
+            }
+
             if (lineModified)
             {
-                resultLine = codePart + commentPart;
+                outputLines = new List<string>(1);
+                outputLines.Add(codePart + commentPart);
                 return true;
             }
 
             return false;
+        }
+
+        // Converts a G2/G3 arc command (I/J or R format) into smooth G1 linear segments with radius interpolation
+        private static List<string> LinearizeArcCommand(
+            string codePart,
+            string commentPart,
+            bool isClockwise,
+            bool isRelativeExtrusion,
+            ref double curX,
+            ref double curY,
+            ref double curZ,
+            ref decimal curE,
+            out bool extrusionChanged)
+        {
+            extrusionChanged = false;
+            List<string> lines = new List<string>();
+
+            bool hasX = false, hasY = false, hasZ = false, hasI = false, hasJ = false, hasR = false, hasE = false, hasF = false;
+            double targetX = curX;
+            double targetY = curY;
+            double targetZ = curZ;
+            double iVal = 0.0;
+            double jVal = 0.0;
+            double rVal = 0.0;
+            decimal eParam = 0m;
+            string fStr = string.Empty;
+
+            foreach (Match pm in ParamRegex.Matches(codePart))
+            {
+                string axis = pm.Groups[1].Value.ToUpperInvariant();
+                string valStr = pm.Groups[2].Value;
+
+                if (axis == "E")
+                {
+                    decimal ev;
+                    if (decimal.TryParse(valStr, NumberStyles.Float, CultureInfo.InvariantCulture, out ev))
+                    {
+                        hasE = true;
+                        eParam = ev;
+                    }
+                }
+                else if (axis == "F")
+                {
+                    hasF = true;
+                    if (valStr.StartsWith(".")) valStr = "0" + valStr;
+                    fStr = valStr;
+                }
+                else
+                {
+                    double dv;
+                    if (double.TryParse(valStr, NumberStyles.Float, CultureInfo.InvariantCulture, out dv))
+                    {
+                        if (axis == "X") { hasX = true; targetX = dv; }
+                        else if (axis == "Y") { hasY = true; targetY = dv; }
+                        else if (axis == "Z") { hasZ = true; targetZ = dv; }
+                        else if (axis == "I") { hasI = true; iVal = dv; }
+                        else if (axis == "J") { hasJ = true; jVal = dv; }
+                        else if (axis == "R") { hasR = true; rVal = dv; }
+                    }
+                }
+            }
+
+            // Compute target absolute E
+            decimal startE = curE;
+            decimal targetE = curE;
+            if (hasE)
+            {
+                if (isRelativeExtrusion)
+                {
+                    targetE = startE + eParam;
+                    extrusionChanged = true;
+                }
+                else
+                {
+                    targetE = eParam;
+                }
+            }
+
+            // Case 1: Spiral Z-hop (no X, no Y, no E, only Z + I/J) -> convert to vertical G1 Z move
+            if (!hasX && !hasY && !hasE && hasZ)
+            {
+                StringBuilder sb = new StringBuilder();
+                sb.Append("G1 Z").Append(targetZ.ToString("0.#####", CultureInfo.InvariantCulture));
+                if (hasF) sb.Append(" F").Append(fStr);
+                sb.Append(commentPart);
+                lines.Add(sb.ToString());
+                curZ = targetZ;
+                return lines;
+            }
+
+            // Convert R-format arc to I/J offsets if I/J are absent
+            if (!hasI && !hasJ && hasR && Math.Abs(rVal) > 1e-6)
+            {
+                double dx = targetX - curX;
+                double dy = targetY - curY;
+                double d2 = dx * dx + dy * dy;
+                double d = Math.Sqrt(d2);
+                if (d > 1e-6)
+                {
+                    double h2 = rVal * rVal - (d2 * 0.25);
+                    if (h2 < 0.0) h2 = 0.0;
+                    double h = Math.Sqrt(h2);
+                    double sign = (isClockwise ? -1.0 : 1.0) * (rVal < 0.0 ? -1.0 : 1.0);
+                    iVal = dx * 0.5 - (dy * h / d) * sign;
+                    jVal = dy * 0.5 + (dx * h / d) * sign;
+                    hasI = true;
+                    hasJ = true;
+                }
+            }
+
+            double startRadius = Math.Sqrt(iVal * iVal + jVal * jVal);
+            double chordLength = Math.Sqrt((targetX - curX) * (targetX - curX) + (targetY - curY) * (targetY - curY));
+
+            // Case 2: Degenerate arc or near-straight chord on huge radius -> single G1 move
+            if ((!hasI && !hasJ) || startRadius < 1e-5 || (chordLength > 1e-5 && startRadius > 500.0 && chordLength < 1.5))
+            {
+                StringBuilder sb = new StringBuilder();
+                sb.Append("G1");
+                if (hasX) sb.Append(" X").Append(targetX.ToString("0.###", CultureInfo.InvariantCulture));
+                if (hasY) sb.Append(" Y").Append(targetY.ToString("0.###", CultureInfo.InvariantCulture));
+                if (hasZ) sb.Append(" Z").Append(targetZ.ToString("0.#####", CultureInfo.InvariantCulture));
+                if (hasE) sb.Append(" E").Append(targetE.ToString("0.#####", CultureInfo.InvariantCulture));
+                if (hasF) sb.Append(" F").Append(fStr);
+                sb.Append(commentPart);
+                lines.Add(sb.ToString());
+
+                curX = targetX;
+                curY = targetY;
+                curZ = targetZ;
+                curE = targetE;
+                return lines;
+            }
+
+            // Case 3: Standard planar/helical arc -> subdivide with start-to-end radius interpolation
+            double cx = curX + iVal;
+            double cy = curY + jVal;
+            double endRadius = Math.Sqrt((targetX - cx) * (targetX - cx) + (targetY - cy) * (targetY - cy));
+
+            double startAngle = Math.Atan2(curY - cy, curX - cx);
+            double endAngle = Math.Atan2(targetY - cy, targetX - cx);
+            double sweep = endAngle - startAngle;
+
+            bool isFullCircle = (chordLength < 1e-4);
+            const double angleEps = 1e-7;
+
+            if (isFullCircle)
+            {
+                sweep = isClockwise ? (-2.0 * Math.PI) : (2.0 * Math.PI);
+            }
+            else if (isClockwise)
+            {
+                if (sweep > angleEps) sweep -= 2.0 * Math.PI;
+                else if (sweep > 0.0) sweep = 0.0;
+            }
+            else
+            {
+                if (sweep < -angleEps) sweep += 2.0 * Math.PI;
+                else if (sweep < 0.0) sweep = 0.0;
+            }
+
+            double avgRadius = 0.5 * (startRadius + endRadius);
+            double arcLength = avgRadius * Math.Abs(sweep);
+            int steps = (int)Math.Ceiling(arcLength / ArcSegmentLengthMm);
+            if (steps < 1) steps = 1;
+            if (steps > 2000) steps = 2000;
+
+            double startZ = curZ;
+            decimal deltaE = targetE - startE;
+
+            for (int k = 1; k <= steps; k++)
+            {
+                double t = (double)k / (double)steps;
+                double xk, yk, zk;
+                decimal ek;
+
+                if (k == steps)
+                {
+                    xk = targetX;
+                    yk = targetY;
+                    zk = targetZ;
+                    ek = targetE;
+                }
+                else
+                {
+                    double angle = startAngle + sweep * t;
+                    double rk = startRadius + (endRadius - startRadius) * t;
+                    xk = cx + rk * Math.Cos(angle);
+                    yk = cy + rk * Math.Sin(angle);
+                    zk = startZ + (targetZ - startZ) * t;
+                    ek = startE + (deltaE * (decimal)k) / (decimal)steps;
+                }
+
+                StringBuilder sb = new StringBuilder(64);
+                sb.Append("G1");
+                sb.Append(" X").Append(xk.ToString("0.###", CultureInfo.InvariantCulture));
+                sb.Append(" Y").Append(yk.ToString("0.###", CultureInfo.InvariantCulture));
+                if (hasZ) sb.Append(" Z").Append(zk.ToString("0.#####", CultureInfo.InvariantCulture));
+                if (hasE) sb.Append(" E").Append(ek.ToString("0.#####", CultureInfo.InvariantCulture));
+                if (k == 1 && hasF) sb.Append(" F").Append(fStr);
+                if (k == steps && commentPart.Length > 0) sb.Append(commentPart);
+
+                lines.Add(sb.ToString());
+            }
+
+            curX = targetX;
+            curY = targetY;
+            curZ = targetZ;
+            curE = targetE;
+            return lines;
         }
 
         // Reads a single line from stream while preserving exact line bytes and exact EOL sequence (CRLF or LF)
@@ -675,7 +971,6 @@ namespace FlashDecompiler
         private string selectedFilePath;
         private bool isDragHover;
 
-        // Constructs the main application window and applies system icon and localization
         public MainForm()
         {
             InitializeUI();
@@ -683,7 +978,6 @@ namespace FlashDecompiler
             ApplyLanguage();
         }
 
-        // Creates and lays out all controls, menus, and event handlers of the main window
         private void InitializeUI()
         {
             this.ClientSize = new Size(480, 320);
@@ -693,11 +987,9 @@ namespace FlashDecompiler
             this.Font = new Font("Segoe UI", 9.5F, FontStyle.Regular);
             this.BackColor = Color.FromArgb(245, 246, 248);
 
-            // Top MenuStrip: Language | Settings (Настройки) | Help (?) (Помощь (?))
             MenuStrip menuStrip = new MenuStrip();
             menuStrip.BackColor = Color.White;
 
-            // 1. Language dropdown (label always stays "Language")
             languageMenuItem = new ToolStripMenuItem("Language");
 
             langEnItem = new ToolStripMenuItem("English");
@@ -715,7 +1007,6 @@ namespace FlashDecompiler
             languageMenuItem.DropDownItems.Add(langEnItem);
             languageMenuItem.DropDownItems.Add(langRuItem);
 
-            // 2. Settings menu item
             settingsMenuItem = new ToolStripMenuItem();
             settingsMenuItem.Click += delegate(object sender, EventArgs e)
             {
@@ -725,7 +1016,6 @@ namespace FlashDecompiler
                 }
             };
 
-            // 3. Help (?) menu item
             helpMenuItem = new ToolStripMenuItem();
             helpMenuItem.Click += delegate(object sender, EventArgs e)
             {
@@ -741,7 +1031,6 @@ namespace FlashDecompiler
             this.MainMenuStrip = menuStrip;
             this.Controls.Add(menuStrip);
 
-            // Large Drag-and-Drop Zone
             dropPanel = new Panel();
             dropPanel.Location = new Point(20, 42);
             dropPanel.Size = new Size(440, 180);
@@ -765,7 +1054,6 @@ namespace FlashDecompiler
             dropPanel.Controls.Add(dropLabel);
             this.Controls.Add(dropPanel);
 
-            // Large Convert Button (same width as drop zone, directly underneath)
             convertButton = new Button();
             convertButton.Location = new Point(20, 238);
             convertButton.Size = new Size(440, 58);
@@ -781,7 +1069,6 @@ namespace FlashDecompiler
             this.Controls.Add(convertButton);
         }
 
-        // Switches active UI language, persists the selection to Registry, and refreshes the window
         private void SwitchLanguage(bool russian)
         {
             Program.IsRussian = russian;
@@ -791,7 +1078,6 @@ namespace FlashDecompiler
             ApplyLanguage();
         }
 
-        // Updates all visible text elements on the main window to match the currently active language
         private void ApplyLanguage()
         {
             this.Text = Strings.AppTitle;
@@ -814,7 +1100,6 @@ namespace FlashDecompiler
             }
         }
 
-        // Loads and assigns the standard Windows printer stock icon to the window title bar
         private void TryApplySystemPrinterIcon()
         {
             Icon printerIcon = SystemIconHelper.GetPrinterIcon();
@@ -824,7 +1109,6 @@ namespace FlashDecompiler
             }
         }
 
-        // Draws the dashed border around the drag-and-drop panel based on hover and selection state
         private void DropPanel_Paint(object sender, PaintEventArgs e)
         {
             Color borderColor = isDragHover
@@ -839,7 +1123,6 @@ namespace FlashDecompiler
             }
         }
 
-        // Highlights the drop zone when a file is dragged over it
         private void DropPanel_DragEnter(object sender, DragEventArgs e)
         {
             if (e.Data.GetDataPresent(DataFormats.FileDrop))
@@ -857,7 +1140,6 @@ namespace FlashDecompiler
             e.Effect = DragDropEffects.None;
         }
 
-        // Restores the drop zone appearance when a dragged file leaves the panel
         private void DropPanel_DragLeave(object sender, EventArgs e)
         {
             isDragHover = false;
@@ -865,7 +1147,6 @@ namespace FlashDecompiler
             dropPanel.Invalidate();
         }
 
-        // Accepts the dropped file and passes it to SetSelectedFile
         private void DropPanel_DragDrop(object sender, DragEventArgs e)
         {
             isDragHover = false;
@@ -878,7 +1159,6 @@ namespace FlashDecompiler
             }
         }
 
-        // Opens a standard file browser dialog when the user clicks the drop zone
         private void DropPanel_Click(object sender, EventArgs e)
         {
             using (OpenFileDialog ofd = new OpenFileDialog())
@@ -892,7 +1172,6 @@ namespace FlashDecompiler
             }
         }
 
-        // Validates that the selected path is an existing .gcode file and enables the Convert button
         private void SetSelectedFile(string path)
         {
             if (!File.Exists(path) || !string.Equals(Path.GetExtension(path), ".gcode", StringComparison.OrdinalIgnoreCase))
@@ -910,7 +1189,6 @@ namespace FlashDecompiler
             dropPanel.Invalidate();
         }
 
-        // Runs conversion on the currently selected file when the Convert button is clicked
         private void ConvertButton_Click(object sender, EventArgs e)
         {
             if (string.IsNullOrEmpty(selectedFilePath))
@@ -928,22 +1206,21 @@ namespace FlashDecompiler
     internal class SettingsForm : Form
     {
         private CheckBox chkEnablePurgeFix;
+        private CheckBox chkEnableArcFix;
         private NumericUpDown numShiftMm;
         private Label lblShiftHint;
         private AppSettings settings;
 
-        // Initializes the Settings dialog with current persisted preferences
         public SettingsForm(Icon parentIcon)
         {
             settings = AppSettings.Load();
             InitializeUI(parentIcon);
         }
 
-        // Builds the controls for toggling and adjusting the startup purge line shift
         private void InitializeUI(Icon parentIcon)
         {
             this.Text = Strings.SettingsWindowTitle;
-            this.ClientSize = new Size(440, 200);
+            this.ClientSize = new Size(440, 240);
             this.FormBorderStyle = FormBorderStyle.FixedDialog;
             this.MaximizeBox = false;
             this.MinimizeBox = false;
@@ -959,10 +1236,9 @@ namespace FlashDecompiler
             toolTip.AutoPopDelay = 12000;
             toolTip.InitialDelay = 200;
 
-            // Checkbox: Enable startup purge line shift
             chkEnablePurgeFix = new CheckBox();
             chkEnablePurgeFix.Text = Strings.SettingsEnablePurgeFix;
-            chkEnablePurgeFix.Location = new Point(20, 22);
+            chkEnablePurgeFix.Location = new Point(20, 20);
             chkEnablePurgeFix.Size = new Size(360, 24);
             chkEnablePurgeFix.Checked = settings.EnablePurgeFix;
             chkEnablePurgeFix.CheckedChanged += delegate(object sender, EventArgs e)
@@ -971,12 +1247,11 @@ namespace FlashDecompiler
             };
             this.Controls.Add(chkEnablePurgeFix);
 
-            // Question mark (?) info button next to checkbox
             Button btnInfo = new Button();
             btnInfo.Text = "?";
             btnInfo.Font = new Font("Segoe UI", 9F, FontStyle.Bold);
             btnInfo.Size = new Size(26, 26);
-            btnInfo.Location = new Point(392, 20);
+            btnInfo.Location = new Point(392, 18);
             btnInfo.Cursor = Cursors.Help;
             toolTip.SetToolTip(btnInfo, Strings.SettingsPurgeTooltip);
             btnInfo.Click += delegate(object sender, EventArgs e)
@@ -989,17 +1264,15 @@ namespace FlashDecompiler
             };
             this.Controls.Add(btnInfo);
 
-            // Shift distance label
             Label lblShift = new Label();
             lblShift.Text = Strings.SettingsShiftLabel;
-            lblShift.Location = new Point(20, 66);
+            lblShift.Location = new Point(20, 58);
             lblShift.Size = new Size(290, 24);
             lblShift.TextAlign = ContentAlignment.MiddleLeft;
             this.Controls.Add(lblShift);
 
-            // NumericUpDown for shift distance (mm)
             numShiftMm = new NumericUpDown();
-            numShiftMm.Location = new Point(318, 65);
+            numShiftMm.Location = new Point(318, 57);
             numShiftMm.Size = new Size(100, 26);
             numShiftMm.DecimalPlaces = 1;
             numShiftMm.Increment = 0.5m;
@@ -1013,20 +1286,42 @@ namespace FlashDecompiler
             };
             this.Controls.Add(numShiftMm);
 
-            // Dynamic preview hint (e.g., -110 mm -> -100.0 mm)
             lblShiftHint = new Label();
-            lblShiftHint.Location = new Point(20, 100);
+            lblShiftHint.Location = new Point(20, 90);
             lblShiftHint.Size = new Size(400, 32);
             lblShiftHint.ForeColor = Color.FromArgb(90, 95, 105);
             lblShiftHint.Font = new Font("Segoe UI", 8.5F, FontStyle.Regular);
             this.Controls.Add(lblShiftHint);
             UpdateHintLabel();
 
-            // Save Button
+            chkEnableArcFix = new CheckBox();
+            chkEnableArcFix.Text = Strings.SettingsEnableArcFix;
+            chkEnableArcFix.Location = new Point(20, 134);
+            chkEnableArcFix.Size = new Size(360, 24);
+            chkEnableArcFix.Checked = settings.EnableArcFix;
+            this.Controls.Add(chkEnableArcFix);
+
+            Button btnArcInfo = new Button();
+            btnArcInfo.Text = "?";
+            btnArcInfo.Font = new Font("Segoe UI", 9F, FontStyle.Bold);
+            btnArcInfo.Size = new Size(26, 26);
+            btnArcInfo.Location = new Point(392, 132);
+            btnArcInfo.Cursor = Cursors.Help;
+            toolTip.SetToolTip(btnArcInfo, Strings.SettingsArcTooltip);
+            btnArcInfo.Click += delegate(object sender, EventArgs e)
+            {
+                MessageBox.Show(
+                    Strings.SettingsArcTooltip,
+                    Strings.SettingsWindowTitle,
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+            };
+            this.Controls.Add(btnArcInfo);
+
             Button btnSave = new Button();
             btnSave.Text = Strings.BtnSave;
             btnSave.Size = new Size(100, 32);
-            btnSave.Location = new Point(210, 150);
+            btnSave.Location = new Point(210, 188);
             btnSave.BackColor = Color.FromArgb(0, 120, 215);
             btnSave.ForeColor = Color.White;
             btnSave.FlatStyle = FlatStyle.Flat;
@@ -1036,17 +1331,17 @@ namespace FlashDecompiler
             {
                 settings.EnablePurgeFix = chkEnablePurgeFix.Checked;
                 settings.PurgeShiftMm = numShiftMm.Value;
+                settings.EnableArcFix = chkEnableArcFix.Checked;
                 settings.Save();
                 this.DialogResult = DialogResult.OK;
                 this.Close();
             };
             this.Controls.Add(btnSave);
 
-            // Cancel Button
             Button btnCancel = new Button();
             btnCancel.Text = Strings.BtnCancel;
             btnCancel.Size = new Size(100, 32);
-            btnCancel.Location = new Point(318, 150);
+            btnCancel.Location = new Point(318, 188);
             btnCancel.Click += delegate(object sender, EventArgs e)
             {
                 this.DialogResult = DialogResult.Cancel;
@@ -1058,7 +1353,6 @@ namespace FlashDecompiler
             this.CancelButton = btnCancel;
         }
 
-        // Updates the dynamic hint showing the resulting boundary coordinate after applying the shift
         private void UpdateHintLabel()
         {
             decimal resultingCoord = 110.0m - numShiftMm.Value;
@@ -1078,7 +1372,6 @@ namespace FlashDecompiler
         private Button closeButton;
         private bool showRussian;
 
-        // Initializes the embedded Help window in the active UI language
         public HelpForm(Icon parentIcon)
         {
             showRussian = Program.IsRussian;
@@ -1125,7 +1418,6 @@ namespace FlashDecompiler
             UpdateContent();
         }
 
-        // Renders the HTML documentation and updates dialog title and buttons for the selected help language
         private void UpdateContent()
         {
             this.Text = showRussian ? "Помощь — Flash Decompiler" : "Help — Flash Decompiler";
@@ -1161,7 +1453,6 @@ namespace FlashDecompiler
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool DestroyIcon(IntPtr hIcon);
 
-        // Extracts and clones the standard Windows stock printer icon via Shell32 WinAPI
         public static Icon GetPrinterIcon()
         {
             try
@@ -1189,7 +1480,6 @@ namespace FlashDecompiler
     // ========================================================================
     internal static class Strings
     {
-        // Returns the localized main window title
         public static string AppTitle
         {
             get
@@ -1200,25 +1490,21 @@ namespace FlashDecompiler
             }
         }
 
-        // Returns the localized Settings menu item label
         public static string MenuSettings
         {
             get { return Program.IsRussian ? "Настройки" : "Settings"; }
         }
 
-        // Returns the localized Help menu item label with question mark
         public static string MenuHelp
         {
             get { return Program.IsRussian ? "Помощь (?)" : "Help (?)"; }
         }
 
-        // Returns the localized Settings dialog title
         public static string SettingsWindowTitle
         {
             get { return Program.IsRussian ? "Настройки — Flash Decompiler" : "Settings — Flash Decompiler"; }
         }
 
-        // Returns the localized checkbox label for enabling purge line shifting
         public static string SettingsEnablePurgeFix
         {
             get
@@ -1229,18 +1515,36 @@ namespace FlashDecompiler
             }
         }
 
-        // Returns the localized tooltip/explanation for the purge line shift option
         public static string SettingsPurgeTooltip
         {
             get
             {
                 return Program.IsRussian
-                    ? "Эта опция нужна в основном для стартовой линии прочистки сопла (Purge Line), которую Flash Studio строит на самом краю стола (-110..+110 мм). Сдвиг применяется ТОЛЬКО к стартовому блоку и не затрагивает геометрию самой 3D-модели. Вы можете отключить эту функцию, если она вам не нужна."
-                    : "This option is mainly needed for the startup nozzle purge line placed at the bed edge (-110..+110 mm) by Flash Studio. The shift applies ONLY to the startup block and never moves your 3D model geometry. You can disable this feature if you do not need it.";
+                    ? "Эта опция нужна в основном для стартовой линии прочистки сопла (Purge Line), которую Flash Studio строит на самом краю стола (-110..+110 мм). Сдвиг применяется ТОЛЬКО к стартовому блоку и не затрагивает геометрию самой 3D-модели."
+                    : "This option is mainly needed for the startup nozzle purge line placed at the bed edge (-110..+110 mm) by Flash Studio. The shift applies ONLY to the startup block and never moves your 3D model geometry.";
             }
         }
 
-        // Returns the localized label for the numeric shift distance field
+        public static string SettingsEnableArcFix
+        {
+            get
+            {
+                return Program.IsRussian
+                    ? "Конвертировать дуги G2/G3 в линии G1"
+                    : "Convert G2/G3 arcs to G1 segments";
+            }
+        }
+
+        public static string SettingsArcTooltip
+        {
+            get
+            {
+                return Program.IsRussian
+                    ? "FlashPrint 5 не понимает команды круговых дуг G2/G3 (опция Arc Fitting) и рисует прямые линии насквозь через круглые детали. Эта опция разбивает дуги на плавные отрезки G1 (~0.35 мм) и упрощает спиральный Z-hop."
+                    : "FlashPrint 5 does not support G2/G3 arc commands (Arc Fitting) and draws straight chords across cylindrical parts. This option subdivides arcs into smooth ~0.35 mm G1 segments and simplifies spiral Z-hops.";
+            }
+        }
+
         public static string SettingsShiftLabel
         {
             get
@@ -1251,7 +1555,6 @@ namespace FlashDecompiler
             }
         }
 
-        // Returns the localized dynamic hint format string for the shift preview
         public static string SettingsShiftHintFormat
         {
             get
@@ -1262,19 +1565,16 @@ namespace FlashDecompiler
             }
         }
 
-        // Returns the localized Save button text
         public static string BtnSave
         {
             get { return Program.IsRussian ? "Сохранить" : "Save"; }
         }
 
-        // Returns the localized Cancel button text
         public static string BtnCancel
         {
             get { return Program.IsRussian ? "Отмена" : "Cancel"; }
         }
 
-        // Returns the localized placeholder text inside the drag-and-drop area
         public static string DropZonePrompt
         {
             get
@@ -1285,25 +1585,21 @@ namespace FlashDecompiler
             }
         }
 
-        // Returns the localized header shown above the selected filename
         public static string DropZoneSelectedPrefix
         {
             get { return Program.IsRussian ? "Выбран файл для конвертации:" : "Selected file for conversion:"; }
         }
 
-        // Returns the localized Convert button text
         public static string BtnConvert
         {
             get { return Program.IsRussian ? "Конвертировать" : "Convert"; }
         }
 
-        // Returns the localized title for the OpenFileDialog
         public static string OpenDialogTitle
         {
             get { return Program.IsRussian ? "Выберите файл G-кода" : "Select a G-Code file"; }
         }
 
-        // Returns the localized file filter for the OpenFileDialog
         public static string OpenDialogFilter
         {
             get
@@ -1314,47 +1610,41 @@ namespace FlashDecompiler
             }
         }
 
-        // Returns the localized MessageBox title for successful conversion
         public static string TitleDone
         {
             get { return Program.IsRussian ? "Flash Decompiler — Готово" : "Flash Decompiler — Done"; }
         }
 
-        // Returns the localized MessageBox title when no changes were required
         public static string TitleNoChanges
         {
             get { return Program.IsRussian ? "Flash Decompiler — Без изменений" : "Flash Decompiler — No Changes"; }
         }
 
-        // Returns the localized MessageBox title for errors
         public static string TitleError
         {
             get { return Program.IsRussian ? "Flash Decompiler — Ошибка" : "Flash Decompiler — Error"; }
         }
 
-        // Returns the localized summary message format for successful conversion
         public static string MsgSuccessFormat
         {
             get
             {
                 return Program.IsRussian
-                    ? "Конвертация успешно завершена.\n\nИсправлено строк стартовой линии: {0}\nСконвертировано строк экструзии (M83 -> M82): {1}\nВсего изменено строк: {2}\n\nТеперь файл можно открывать и печатать в FlashPrint 5."
-                    : "Conversion completed successfully.\n\nStartup purge lines fixed: {0}\nExtrusion lines converted (M83 -> M82): {1}\nTotal modified lines: {2}\n\nYou can now open and print the file in FlashPrint 5.";
+                    ? "Конвертация успешно завершена.\n\nИсправлено строк стартовой линии: {0}\nСконвертировано строк экструзии (M83 -> M82): {1}\nЛинеаризовано дуг (G2/G3 -> G1): {2}\nВсего изменено строк: {3}\n\nТеперь файл можно открывать и печатать в FlashPrint 5."
+                    : "Conversion completed successfully.\n\nStartup purge lines fixed: {0}\nExtrusion lines converted (M83 -> M82): {1}\nArcs linearized (G2/G3 -> G1): {2}\nTotal modified lines: {3}\n\nYou can now open and print the file in FlashPrint 5.";
             }
         }
 
-        // Returns the localized message when the file is already compatible
         public static string MsgNoChanges
         {
             get
             {
                 return Program.IsRussian
-                    ? "Файл уже совместим с FlashPrint 5 (нарушений границ и относительной экструзии M83 не найдено). Файл не изменялся."
-                    : "The file is already compatible with FlashPrint 5 (no boundary issues or M83 relative extrusion found). The file was not modified.";
+                    ? "Файл уже совместим с FlashPrint 5 (нарушений границ, относительной экструзии M83 и дуг G2/G3 не найдено). Файл не изменялся."
+                    : "The file is already compatible with FlashPrint 5 (no boundary issues, M83 relative extrusion, or G2/G3 arcs found). The file was not modified.";
             }
         }
 
-        // Returns the localized error message for non-.gcode files
         public static string MsgInvalidFile
         {
             get
@@ -1365,7 +1655,6 @@ namespace FlashDecompiler
             }
         }
 
-        // Returns the localized error message format for file I/O access failures
         public static string MsgAccessErrorFormat
         {
             get
@@ -1376,7 +1665,6 @@ namespace FlashDecompiler
             }
         }
 
-        // Embedded Russian HTML documentation
         public const string HelpHtmlRu = @"<!DOCTYPE html>
 <html><head><meta charset='utf-8'><style>
 body { font-family: 'Segoe UI', sans-serif; font-size: 13px; color: #222; line-height: 1.5; margin: 16px; }
@@ -1387,43 +1675,29 @@ li { margin-bottom: 6px; }
 code { background: #f3f4f6; padding: 2px 5px; border-radius: 3px; font-family: Consolas, monospace; font-size: 12px; }
 .box { background: #f0f7ff; border-left: 3px solid #0078D7; padding: 8px 12px; margin: 10px 0; }
 </style></head><body>
-<h1>Flash Decompiler — Конвертер G-кода (v1.5)</h1>
+<h1>Flash Decompiler — Конвертер G-кода (v1.8)</h1>
 <p>Утилита преобразует файлы <code>.gcode</code>, экспортированные из <b>Flash Studio Desktop (Orca-FlashForge)</b> и других современных слайсеров, в формат, полностью совместимый с программой <b>FlashPrint 5</b>.</p>
-
-<h2>Совместимые принтеры</h2>
-<p>Разработано для <b>FlashForge Adventurer 5M</b> (рабочая область 220&times;220 мм, координаты от -110 до +110 мм). Также подходит для других принтеров FlashForge с аналогичным размером стола (например, Adventurer 5M Pro).</p>
 
 <h2>Что именно исправляет программа</h2>
 <ul>
   <li><b>1. Ошибка выхода за пределы стола (Purge Line):</b><br>
-  Flash Studio Desktop строит стартовую линию прочистки сопла по самому краю стола (координаты <code>110</code>, <code>-110</code>, <code>-109.6</code>), из-за чего FlashPrint 5 может блокировать отправку на печать. Программа находит такие координаты <b>только в стартовом блоке</b> (до начала печати модели) и сдвигает их к центру на заданное в меню <b>Настройки</b> расстояние (по умолчанию 10 мм &rarr; до <code>&plusmn;100 мм</code>), не затрагивая геометрию самой детали.</li>
+  Сдвигает крайние координаты стартовой линии прочистки сопла к центру на заданное в меню <b>Настройки</b> расстояние (по умолчанию 10 мм &rarr; до <code>&plusmn;100 мм</code>), не затрагивая геометрию самой детали.</li>
 
-  <li><b>2. Пропажа линий и неверный расход пластика (конвертация M83 &rarr; M82):</b><br>
-  Современные слайсеры используют относительную экструзию (<code>M83</code>), где каждое значение <code>E</code> означает приращение пластика на текущем шаге. Просмотрщик FlashPrint 5 игнорирует <code>M83</code> и читает все <code>E</code> как абсолютные (<code>M82</code>). Flash Decompiler заменяет <code>M83</code> на <code>M82</code> и точно пересчитывает все значения <code>E</code> в абсолютные координаты (с учётом всех сбросов <code>G92 E0</code>).</li>
+  <li><b>2. Конвертация экструзии (M83 &rarr; M82):</b><br>
+  Заменяет относительную экструзию <code>M83</code> на абсолютную <code>M82</code> с точным пересчётом всех значений <code>E</code> (с учётом сбросов <code>G92 E0</code>), чтобы FlashPrint 5 корректно показывал все линии и расход пластика.</li>
 
-  <li><b>3. Нормализация дробных чисел:</b><br>
-  Короткая запись чисел без нуля (например, <code>E.8</code>, <code>Z.2</code>, <code>X-.439</code>) приводится к строгому виду (<code>E0.8</code>, <code>Z0.2</code>, <code>X-0.439</code>).</li>
-</ul>
+  <li><b>3. Линеаризация дуг (G2/G3 &rarr; G1):</b><br>
+  FlashPrint 5 игнорирует параметры дуг <code>I/J</code> и проводит прямые хорды насквозь через круглые стенки. Программа разбивает команды <code>G2</code>/<code>G3</code> на плавные отрезки <code>G1</code> (~0.35 мм) с интерполяцией радиуса и пропорциональным распределением пластика, а спиральный Z-hop упрощает до вертикального подъёма.</li>
 
-<h2>Настройки и выбор языка</h2>
-<ul>
-  <li><b>Language:</b> позволяет вручную переключить язык интерфейса (English / Русский), если системная локаль определилась некорректно. Выбор сохраняется автоматически.</li>
-  <li><b>Настройки &rarr; Сдвигать координаты за пределами стола:</b> включает или отключает смещение стартовой линии. Если функция не нужна, снимите галочку.</li>
-  <li><b>Настройки &rarr; Сдвиг стартовой линии к центру (мм):</b> задаёт глубину смещения (от 0 до 30 мм, по умолчанию 10 мм). Повторный запуск на уже обработанном файле дополнительно подожмёт линию, если новый сдвиг больше предыдущего.</li>
+  <li><b>4. Нормализация дробных чисел:</b><br>
+  Приводит короткую запись (<code>E.8</code>, <code>Z.2</code>) к строгому виду (<code>E0.8</code>, <code>Z0.2</code>).</li>
 </ul>
 
 <div class='box'>
-  <b>Безопасность данных:</b> Комментарии, блок настроек (<code>CONFIG_BLOCK</code>), миниатюры (<code>THUMBNAIL_BLOCK</code>), кодировка UTF-8 и переносы строк сохраняются без изменений. Перезапись выполняется атомарно через временный файл. Все настройки хранятся в реестре Windows для текущего пользователя.
+  <b>Безопасность данных:</b> Комментарии, блок настроек (<code>CONFIG_BLOCK</code>), миниатюры (<code>THUMBNAIL_BLOCK</code>), кодировка UTF-8 и переносы строк сохраняются без изменений. Перезапись выполняется атомарно через временный файл.
 </div>
-
-<h2>Как пользоваться</h2>
-<ul>
-  <li><b>Способ 1 (окно программы):</b> перетащите файл <code>.gcode</code> в верхнее поле (или кликните по нему для выбора) и нажмите кнопку <b>Конвертировать</b>.</li>
-  <li><b>Способ 2 (быстрый):</b> перетащите файл <code>.gcode</code> мышкой прямо на значок <code>FlashDecompiler.exe</code>. Программа сразу выполнит конвертацию без открытия главного окна, подаст системный звук, покажет отчёт и закроется после нажатия <b>OK</b>.</li>
-</ul>
 </body></html>";
 
-        // Embedded English HTML documentation
         public const string HelpHtmlEn = @"<!DOCTYPE html>
 <html><head><meta charset='utf-8'><style>
 body { font-family: 'Segoe UI', sans-serif; font-size: 13px; color: #222; line-height: 1.5; margin: 16px; }
@@ -1434,40 +1708,27 @@ li { margin-bottom: 6px; }
 code { background: #f3f4f6; padding: 2px 5px; border-radius: 3px; font-family: Consolas, monospace; font-size: 12px; }
 .box { background: #f0f7ff; border-left: 3px solid #0078D7; padding: 8px 12px; margin: 10px 0; }
 </style></head><body>
-<h1>Flash Decompiler — G-Code Converter (v1.5)</h1>
+<h1>Flash Decompiler — G-Code Converter (v1.8)</h1>
 <p>This utility converts <code>.gcode</code> files exported from <b>Flash Studio Desktop (Orca-FlashForge)</b> and other modern slicers into a format fully compatible with <b>FlashPrint 5</b>.</p>
-
-<h2>Supported Printers</h2>
-<p>Designed for <b>FlashForge Adventurer 5M</b> (220&times;220 mm build plate, coordinates from -110 to +110 mm). Compatible with other FlashForge printers sharing the same build plate size (e.g., Adventurer 5M Pro).</p>
 
 <h2>What This Tool Fixes</h2>
 <ul>
   <li><b>1. Out-of-Bounds Purge Line Error:</b><br>
-  Flash Studio Desktop places the startup purge line at the very edge of the bed (<code>110</code>, <code>-110</code>, <code>-109.6</code>), which can cause FlashPrint 5 to reject the file. This tool scans <b>only the startup block</b> (before model printing begins) and shifts out-of-bounds X/Y coordinates inward by the distance configured in <b>Settings</b> (default 10 mm &rarr; <code>&plusmn;100 mm</code>), leaving model geometry untouched.</li>
+  Shifts out-of-bounds startup purge line coordinates inward by the distance configured in <b>Settings</b> (default 10 mm &rarr; <code>&plusmn;100 mm</code>), leaving model geometry untouched.</li>
 
-  <li><b>2. Missing Preview Lines &amp; Wrong Filament Usage (M83 &rarr; M82 Conversion):</b><br>
-  Modern slicers output relative extrusion (<code>M83</code>), where each <code>E</code> value represents an incremental step. FlashPrint 5 ignores <code>M83</code> and reads all <code>E</code> values as absolute (<code>M82</code>). Flash Decompiler replaces <code>M83</code> with <code>M82</code> and recalculates all <code>E</code> values into exact absolute coordinates (respecting all <code>G92 E0</code> resets).</li>
+  <li><b>2. Extrusion Conversion (M83 &rarr; M82):</b><br>
+  Replaces relative extrusion (<code>M83</code>) with absolute extrusion (<code>M82</code>) and recalculates all <code>E</code> values (respecting <code>G92 E0</code> resets) so FlashPrint 5 displays all lines and accurate filament usage.</li>
 
-  <li><b>3. Decimal Number Normalization:</b><br>
-  Shorthand decimals without leading zeros (e.g., <code>E.8</code>, <code>Z.2</code>, <code>X-.439</code>) are normalized to strict format (<code>E0.8</code>, <code>Z0.2</code>, <code>X-0.439</code>).</li>
-</ul>
+  <li><b>3. Arc Linearization (G2/G3 &rarr; G1):</b><br>
+  FlashPrint 5 ignores <code>I/J</code> arc parameters and draws straight chords across circular walls. This tool subdivides <code>G2</code>/<code>G3</code> arcs into smooth ~0.35 mm <code>G1</code> segments with radius interpolation and exact proportional extrusion, and simplifies spiral Z-hops into vertical moves.</li>
 
-<h2>Settings &amp; Language</h2>
-<ul>
-  <li><b>Language:</b> lets you manually switch the UI language (English / Русский) at any time. Your selection is saved automatically.</li>
-  <li><b>Settings &rarr; Shift out-of-bounds coordinates inward:</b> toggles startup purge line shifting on or off. Uncheck if you do not need this adjustment.</li>
-  <li><b>Settings &rarr; Startup line inward shift (mm):</b> sets the inward shift distance (0 to 30 mm, default 10 mm). Re-running on an already converted file will shift the line further inward if the new offset is larger.</li>
+  <li><b>4. Decimal Number Normalization:</b><br>
+  Normalizes shorthand decimals (<code>E.8</code>, <code>Z.2</code>) to strict format (<code>E0.8</code>, <code>Z0.2</code>).</li>
 </ul>
 
 <div class='box'>
-  <b>Data Safety:</b> Comments, configuration blocks (<code>CONFIG_BLOCK</code>), thumbnails (<code>THUMBNAIL_BLOCK</code>), UTF-8 encoding, and original line endings are preserved verbatim. File replacement is performed atomically via a temporary file. All settings are stored in the Windows Registry for the current user.
+  <b>Data Safety:</b> Comments, configuration blocks (<code>CONFIG_BLOCK</code>), thumbnails (<code>THUMBNAIL_BLOCK</code>), UTF-8 encoding, and original line endings are preserved verbatim. File replacement is performed atomically via a temporary file.
 </div>
-
-<h2>How to Use</h2>
-<ul>
-  <li><b>Method 1 (GUI):</b> Drag and drop a <code>.gcode</code> file into the drop zone (or click it to browse) and press <b>Convert</b>.</li>
-  <li><b>Method 2 (Quick Drag &amp; Drop):</b> Drag a <code>.gcode</code> file directly onto <code>FlashDecompiler.exe</code>. It converts immediately without opening the main window, plays a system sound, displays the summary, and closes automatically when you click <b>OK</b>.</li>
-</ul>
 </body></html>";
     }
 }
