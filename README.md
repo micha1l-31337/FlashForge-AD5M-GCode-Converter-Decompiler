@@ -1,81 +1,59 @@
-# Flash Decompiler — G-Code Converter for FlashPrint 5
+# Flash Decompiler
 
-## About
+A lightweight, standalone Windows 10/11 application for FlashForge 3D printer owners. It lets you convert modern G-code files for FlashPrint 5 and earlier FlashForge hardware, send print jobs directly to your printers over the local network in one click, and monitor printing in real time.
 
-**Flash Decompiler** is a simple, lightweight Windows 10/11 utility with **just one Convert button**. It converts `.gcode` files created in modern slicers (**Flash Studio Desktop**, **OrcaSlicer**, etc.) into a format that the older **FlashPrint 5** software can properly preview and print.
-
-No installation, Python, or extra libraries are required — just download and run.
-
----
+![Flash Decompiler Screenshot](screenshot.png)
 
 ## Key Features
 
-- **G-Code Format Conversion (`M83` → `M82`):** Translates modern relative extrusion commands into the classic absolute format that FlashPrint 5 understands, fixing missing preview lines and incorrect filament estimates.
+- One-click G-code conversion: adapts modern G-code files from Flash Studio Desktop (Orca-FlashForge) and other slicers so they open and print cleanly in FlashPrint 5 and on earlier FlashForge printers.
+- Direct LAN printing: drag and drop a .gcode, .3mf, or .gx file and send it straight to your printer by its local IP address in one click, with automatic verification that .3mf files are sliced and ready to print.
+- 100% offline operation: works purely over your local Wi-Fi or Ethernet network without cloud accounts, subscriptions, or internet access.
+- Real-time print monitoring: track current print status, file name, progress percentage, estimated model weight, nozzle and bed temperatures, current/total layers, and remaining time.
+- Remote print controls: pause, resume, or stop an active print job directly from your PC (with confirmation before stopping).
+- Multi-printer support: save and switch between up to 8 FlashForge printers with customizable status refresh intervals.
+- Clean Windows interface: supports System, Light, and Dark themes, English and Russian languages, and full keyboard navigation.
 
-- **Build Plate Boundary Check:** Automatically checks the startup test strip (purge line) and shifts it inward if it goes outside the printable area, preventing FlashPrint 5 from blocking the print.
+## Supported FlashForge Printers
 
-- **One-Click Simplicity:** Drag and drop your `.gcode` file into the window and press **Convert** — or simply drop the file directly onto the `FlashDecompiler.exe` icon.
+Flash Decompiler supports both modern and legacy FlashForge local network protocols, covering a wide range of Wi-Fi and Ethernet models:
 
-- **Bilingual Interface:** Automatically switches between **English** and **Russian** depending on your Windows language, and includes a built-in **Help (?)** window.
+- Latest generation: Adventurer 5M (AD5M), Adventurer 5M Pro, AD5X
+- Guider series: Guider 3, Guider 3 Plus, Guider 3 Ultra, Guider II, Guider IIs
+- Creator series: Creator 3, Creator 3 Pro, Creator 4 (network-enabled models)
+- Adventurer series: Adventurer 3, Adventurer 4, and other FlashForge printers with local LAN support
 
----
+## Download
 
-## Supported Printers
-
-Designed for **FlashForge Adventurer 5M** (`220 × 220 mm` build plate). Also compatible with **Adventurer 5M Pro** and other FlashForge printers with the same build plate size.
-
----
-
-## Download & Usage
-
-1. Download `FlashDecompiler.exe` from the **[Releases](../../releases)** section.
-
-2. Launch the program, drag your `.gcode` file into the window, and click **Convert**.
-
-3. Open the converted file in **FlashPrint 5** and print as usual.
-
-*(You can also build the `.exe` yourself from the `sources/` folder by running `build.bat` on any Windows 10/11 PC.)*
+Download the latest ready-to-use version from the Releases section:
+https://github.com/micha1l-31337/FlashForge-Decompiler/releases
 
 ---
-<img width="2720" height="1530" alt="FlashDecompiler-Sotware" src="https://github.com/user-attachments/assets/ce952855-0113-481c-b37f-60ebd0dba8fb" />
----
 
-# RU
+# Flash Decompiler (На русском)
 
-## О программе
-
-**Flash Decompiler** — это простая и лёгкая утилита для Windows 10/11 с **всего одной кнопкой «Конвертировать»**. Она преобразует файлы `.gcode` из современных слайсеров (**Flash Studio Desktop**, **OrcaSlicer** и др.) в формат, который корректно открывает, отображает и печатает более старая программа **FlashPrint 5**.
-
-Программа работает сразу после скачивания — устанавливать Python или дополнительные библиотеки не нужно.
-
----
+Легковесное приложение для Windows 10 и Windows 11 для владельцев 3D-принтеров FlashForge. Программа помогает в один клик конвертировать современные версии G-кода в формат, совместимый с FlashPrint 5 и ранними моделями оборудования FlashForge, а также отправлять файлы на печать по локальной сети и следить за работой принтера.
 
 ## Основные возможности
 
-- **Конвертация формата (`M83` → `M82`):** Переводит современный режим экструзии в классический формат, понятный FlashPrint 5, благодаря чему на предпросмотре отображаются все линии модели и корректный расход пластика.
+- Конвертация G-кода в один клик: адаптирует файлы из Flash Studio Desktop (Orca-FlashForge) и других современных слайсеров под стандарт FlashPrint 5 и ранних принтеров FlashForge.
+- Прямая отправка на печать: перетащите файл .gcode, .3mf или .gx в окно программы и отправьте его на принтер по IP-адресу в один клик. Перед отправкой .3mf программа автоматически проверяет, подготовлен ли файл в слайсере.
+- Полностью оффлайн: работает исключительно по локальной сети (Wi-Fi или Ethernet) без облачных сервисов, регистрации и доступа в интернет.
+- Мониторинг печати в реальном времени: отображает статус принтера, имя файла, прогресс в процентах, расчётный вес модели, температуру сопла и стола, текущий и оставшиеся слои, а также оставшееся время до завершения.
+- Управление печатью с компьютера: кнопки Пауза / Продолжить и Стоп (с подтверждением остановки).
+- Поддержка нескольких принтеров: сохраняйте до 8 устройств FlashForge и настраивайте индивидуальную частоту обновления статуса для каждого принтера.
+- Удобный интерфейс Windows: поддержка системной, светлой и тёмной темы, русский и английский языки, управление с клавиатуры и подсказки для программ экранного доступа.
 
-- **Контроль границ печатной области:** Следит за тем, чтобы стартовая тестовая полоска не выходила за пределы рабочего стола, и аккуратно сдвигает её внутрь, чтобы FlashPrint 5 не выдавал ошибку.
+## Поддерживаемые принтеры FlashForge
 
-- **Максимальная простота:** Перетащите файл `.gcode` в окно программы и нажмите **Конвертировать** — или просто перетащите файл мышкой прямо на значок `FlashDecompiler.exe`.
+Программа поддерживает как современный, так и классический локальные протоколы FlashForge, благодаря чему работает с большинством сетевых моделей:
 
-- **Двуязычный интерфейс:** Автоматически подстраивается под язык Windows (**русский** или **английский**) и содержит встроенную справку **Help (?)**.
+- Последние поколения: Adventurer 5M (AD5M), Adventurer 5M Pro, AD5X
+- Серия Guider: Guider 3, Guider 3 Plus, Guider 3 Ultra, Guider II, Guider IIs
+- Серия Creator: Creator 3, Creator 3 Pro, Creator 4 (модели с поддержкой сети)
+- Серия Adventurer: Adventurer 3, Adventurer 4 и другие принтеры FlashForge с локальным режимом (LAN)
 
----
+## Скачать
 
-## Совместимые принтеры
-
-Создано для **FlashForge Adventurer 5M** (стол `220 × 220 мм`). Подходит также для **Adventurer 5M Pro** и других принтеров FlashForge с аналогичным размером рабочей области.
-
----
-
-## Скачивание
-
-1. Скачайте готовый `FlashDecompiler.exe` в разделе **[Releases](../../releases)**.
-
-2. Запустите программу, перетащите файл `.gcode` в окно и нажмите **Конвертировать**.
-
-3. Откройте обновлённый файл в **FlashPrint 5** и отправляйте на печать.
-
-*(При желании `.exe` можно собрать самостоятельно из папки `sources/`, просто запустив `build.bat` на любом ПК с Windows 10/11.)*
-
-
+Скачивайте последнюю готовую версию программы в разделе Releases:
+https://github.com/micha1l-31337/FlashForge-Decompiler/releases
