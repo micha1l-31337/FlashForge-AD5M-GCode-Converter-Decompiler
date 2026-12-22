@@ -1,8 +1,8 @@
 # Flash Decompiler
 
-A lightweight, standalone Windows 10/11 application for FlashForge 3D printer owners. It lets you convert modern G-code files for FlashPrint 5 and earlier FlashForge hardware, send print jobs directly to your printers over the local network in one click, and monitor printing in real time.
+Windows 10/11 application for FlashForge 3D printer owners. It lets you convert modern .gcode files for FlashPrint 5 and earlier FlashForge hardware, send print jobs directly to your printers over the local network in one click, and monitor printing in real time.
 
-![Flash Decompiler Screenshot](screenshot.png)
+<img width="2688" height="1512" alt="1797975970178_resized" src="https://github.com/user-attachments/assets/48838060-1971-4ab2-823d-59903008d07c" />
 
 ## Key Features
 
@@ -25,8 +25,7 @@ Flash Decompiler supports both modern and legacy FlashForge local network protoc
 
 ## Download
 
-Download the latest ready-to-use version from the Releases section:
-https://github.com/micha1l-31337/FlashForge-Decompiler/releases
+Download the latest version from the [Releases](https://github.com/micha1l-31337/FlashForge-Decompiler/releases)
 
 ---
 
@@ -55,5 +54,4 @@ https://github.com/micha1l-31337/FlashForge-Decompiler/releases
 
 ## Скачать
 
-Скачивайте последнюю готовую версию программы в разделе Releases:
-https://github.com/micha1l-31337/FlashForge-Decompiler/releases
+Скачать последнюю версию по ссылке в [Releases](https://github.com/micha1l-31337/FlashForge-Decompiler/releases)
