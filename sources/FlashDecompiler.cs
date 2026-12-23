@@ -1,6 +1,6 @@
 ﻿/*
  * ============================================================================
- * Flash Decompiler — G-Code Converter & LAN Print Manager v2.4
+ * Flash Decompiler — G-Code Converter & LAN Print Manager v2.5
  * ============================================================================
  *
  * PURPOSE:
@@ -347,7 +347,7 @@ namespace FlashDecompiler
 
     internal static class GitHubUpdater
     {
-        public const string CurrentVersion = "2.4";
+        public const string CurrentVersion = "2.5";
         public const string ProjectUrl = "https://github.com/micha1l-31337/FlashForge-Decompiler";
         public const string ApiLatestReleaseUrl = "https://api.github.com/repos/micha1l-31337/FlashForge-Decompiler/releases/latest";
         public const string AuthorEmail = "info@wwwhome.ru";
@@ -593,13 +593,13 @@ namespace FlashDecompiler
                 {
                     if (fs.Length < 22) return false;
 
-                    // Verify ZIP local file header signature (PK  )
+                    // Verify ZIP local file header signature (PK)
                     byte[] magic = new byte[4];
                     if (fs.Read(magic, 0, 4) != 4) return false;
                     if (magic[0] != 0x50 || magic[1] != 0x4B || magic[2] != 0x03 || magic[3] != 0x04)
                         return false;
 
-                    // Locate End of Central Directory (EOCD: PK  ) near end of file
+                    // Locate End of Central Directory (EOCD: PK) near end of file
                     int tailLen = (int)Math.Min(fs.Length, 65557L);
                     byte[] tail = new byte[tailLen];
                     fs.Seek(fs.Length - tailLen, SeekOrigin.Begin);
@@ -2349,6 +2349,7 @@ namespace FlashDecompiler
         {
             base.OnHandleCreated(e);
             AppTheme.ApplyTitleBarTheme(this);
+            SystemIconHelper.ApplyEmbeddedExeIcons(this);
         }
 
         protected override void OnShown(EventArgs e)
@@ -3283,6 +3284,13 @@ namespace FlashDecompiler
 
         private void TryApplySystemPrinterIcon()
         {
+            Icon exeIcon = SystemIconHelper.GetEmbeddedExeIcon();
+            if (exeIcon != null)
+            {
+                this.Icon = exeIcon;
+                return;
+            }
+
             Icon printerIcon = SystemIconHelper.GetPrinterIcon();
             if (printerIcon != null) this.Icon = printerIcon;
         }
@@ -4110,7 +4118,7 @@ namespace FlashDecompiler
 
         private void UpdateContent()
         {
-            this.Text = showRussian ? "Помощь — Flash Decompiler v2.4" : "Help — Flash Decompiler v2.4";
+            this.Text = showRussian ? "Помощь — Flash Decompiler v2.5" : "Help — Flash Decompiler v2.5";
             langToggleButton.Text = showRussian ? "Switch to English" : "На русском";
             closeButton.Text = showRussian ? "Закрыть" : "Close";
             browser.DocumentText = Strings.BuildHelpHtml(showRussian, AppTheme.IsDark);
@@ -4137,11 +4145,60 @@ namespace FlashDecompiler
             public string szPath;
         }
 
+        private const int WM_SETICON = 0x0080;
+        private const int ICON_SMALL = 0;
+        private const int ICON_BIG = 1;
+
         [DllImport("shell32.dll", SetLastError = false)]
         private static extern int SHGetStockIconInfo(uint siid, uint uFlags, ref SHSTOCKICONINFO psii);
 
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        private static extern uint ExtractIconEx(string lpszFile, int nIconIndex, IntPtr[] phiconLarge, IntPtr[] phiconSmall, uint nIcons);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool DestroyIcon(IntPtr hIcon);
+
+        public static Icon GetEmbeddedExeIcon()
+        {
+            try
+            {
+                IntPtr[] largeIcons = new IntPtr[1];
+                IntPtr[] smallIcons = new IntPtr[1];
+                uint count = ExtractIconEx(Application.ExecutablePath, 0, largeIcons, smallIcons, 1);
+                if (count > 0)
+                {
+                    IntPtr hPick = smallIcons[0] != IntPtr.Zero ? smallIcons[0] : largeIcons[0];
+                    Icon cloned = hPick != IntPtr.Zero ? (Icon)Icon.FromHandle(hPick).Clone() : null;
+                    if (largeIcons[0] != IntPtr.Zero) DestroyIcon(largeIcons[0]);
+                    if (smallIcons[0] != IntPtr.Zero) DestroyIcon(smallIcons[0]);
+                    return cloned;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        public static void ApplyEmbeddedExeIcons(Form form)
+        {
+            if (form == null || !form.IsHandleCreated) return;
+            try
+            {
+                IntPtr[] largeIcons = new IntPtr[1];
+                IntPtr[] smallIcons = new IntPtr[1];
+                uint count = ExtractIconEx(Application.ExecutablePath, 0, largeIcons, smallIcons, 1);
+                if (count > 0)
+                {
+                    if (smallIcons[0] != IntPtr.Zero)
+                        SendMessage(form.Handle, WM_SETICON, new IntPtr(ICON_SMALL), smallIcons[0]);
+                    if (largeIcons[0] != IntPtr.Zero)
+                        SendMessage(form.Handle, WM_SETICON, new IntPtr(ICON_BIG), largeIcons[0]);
+                }
+            }
+            catch { }
+        }
 
         public static Icon GetPrinterIcon()
         {
@@ -4167,7 +4224,7 @@ namespace FlashDecompiler
     // ========================================================================
     internal static class Strings
     {
-        public static string AppTitle { get { return Program.IsRussian ? "Flash Decompiler v2.4 — Конвертер и LAN-печать" : "Flash Decompiler v2.4 — Converter & LAN Print"; } }
+        public static string AppTitle { get { return Program.IsRussian ? "Flash Decompiler v2.5 — Конвертер и LAN-печать" : "Flash Decompiler v2.5 — Converter & LAN Print"; } }
         public static string MenuPrinters { get { return Program.IsRussian ? "&Принтеры" : "&Printers"; } }
         public static string MenuSettings { get { return Program.IsRussian ? "&Настройки" : "&Settings"; } }
         public static string MenuHelp { get { return Program.IsRussian ? "П&омощь (?)" : "&Help (?)"; } }
@@ -4369,7 +4426,7 @@ namespace FlashDecompiler
             if (russian)
             {
                 return "<!DOCTYPE html><html><head><meta charset='utf-8'><style>" + css + "</style></head><body>" +
-                    "<h1>Flash Decompiler v2.4 — Справка</h1>" +
+                    "<h1>Flash Decompiler v2.5 — Справка</h1>" +
                     "<p>Утилита объединяет две задачи для владельцев 3D-принтеров <b>FlashForge</b> (Adventurer 5M, 5M Pro, AD5X, Guider 3 и др.): конвертацию файлов <code>.gcode</code> под <b>FlashPrint 5</b> и прямое управление принтером по локальной сети без облачных сервисов.</p>" +
                     "<p>Тему оформления (Системная, Тёмная или Светлая) и проверку обновлений через GitHub можно настроить в меню <b>Настройки</b>. Доступны горячие клавиши меню: <code>Alt+L</code> (Language), <code>Alt+П</code> (Принтеры), <code>Alt+Н</code> (Настройки), <code>Alt+О</code> (Помощь).</p>" +
 
@@ -4411,7 +4468,7 @@ namespace FlashDecompiler
             else
             {
                 return "<!DOCTYPE html><html><head><meta charset='utf-8'><style>" + css + "</style></head><body>" +
-                    "<h1>Flash Decompiler v2.4 — Help</h1>" +
+                    "<h1>Flash Decompiler v2.5 — Help</h1>" +
                     "<p>This standalone utility combines two tools for <b>FlashForge</b> 3D printers (Adventurer 5M, 5M Pro, AD5X, Guider 3, etc.): converting <code>.gcode</code> files for <b>FlashPrint 5</b> and local LAN monitoring/printing without cloud services.</p>" +
                     "<p>You can choose the appearance theme (System, Dark, or Light) and configure GitHub update checks in <b>Settings</b>. Keyboard menu shortcuts: <code>Alt+L</code> (Language), <code>Alt+P</code> (Printers), <code>Alt+S</code> (Settings), <code>Alt+H</code> (Help).</p>" +
 
