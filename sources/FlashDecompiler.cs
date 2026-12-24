@@ -1,6 +1,6 @@
 ﻿/*
  * ============================================================================
- * Flash Decompiler — G-Code Converter & LAN Print Manager v2.5
+ * Flash Decompiler — G-Code Converter & LAN Print Manager v3.0
  * ============================================================================
  *
  * PURPOSE:
@@ -30,6 +30,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.IO;
+using System.IO.Compression;
 using System.Media;
 using System.Net;
 using System.Net.Sockets;
@@ -347,7 +348,7 @@ namespace FlashDecompiler
 
     internal static class GitHubUpdater
     {
-        public const string CurrentVersion = "2.5";
+        public const string CurrentVersion = "3.0";
         public const string ProjectUrl = "https://github.com/micha1l-31337/FlashForge-Decompiler";
         public const string ApiLatestReleaseUrl = "https://api.github.com/repos/micha1l-31337/FlashForge-Decompiler/releases/latest";
         public const string AuthorEmail = "info@wwwhome.ru";
@@ -563,6 +564,7 @@ namespace FlashDecompiler
         public double? BedTemp;
         public double? BedTarget;
         public string ErrorMessage;
+        public string CameraStreamUrl;
 
         public PrinterTelemetry()
         {
@@ -571,6 +573,7 @@ namespace FlashDecompiler
             PrinterName = string.Empty;
             FileName = string.Empty;
             ErrorMessage = string.Empty;
+            CameraStreamUrl = string.Empty;
         }
     }
 
@@ -578,6 +581,491 @@ namespace FlashDecompiler
     {
         public bool Ok;
         public string Message;
+    }
+
+    internal class PrinterTestResult
+    {
+        public bool Ok;
+        public string Transport;
+        public int ErrorCode;
+        public string RawMessage;
+        public string UserMessage;
+        public string DetectedName;
+    }
+
+    // ========================================================================
+    // In-Memory Debug Store (Last Raw JSON / TCP Payload per Printer)
+    // ========================================================================
+    internal class PrinterDebugRecord
+    {
+        public string PrinterId;
+        public string PrinterName;
+        public string IpAddress;
+        public DateTime Timestamp;
+        public string Transport;
+        public int HttpStatusCode;
+        public string RawPayload;
+        public string ErrorText;
+    }
+
+    internal static class DebugStore
+    {
+        private static readonly object SyncLock = new object();
+        private static readonly Dictionary<string, PrinterDebugRecord> Records = new Dictionary<string, PrinterDebugRecord>(StringComparer.OrdinalIgnoreCase);
+
+        public static void Record(PrinterConfig printer, string transport, int httpCode, string rawPayload, string errorText)
+        {
+            if (printer == null || string.IsNullOrEmpty(printer.Id)) return;
+            lock (SyncLock)
+            {
+                PrinterDebugRecord rec = new PrinterDebugRecord();
+                rec.PrinterId = printer.Id;
+                rec.PrinterName = printer.DisplayNameOnly();
+                rec.IpAddress = printer.IpAddress ?? string.Empty;
+                rec.Timestamp = DateTime.Now;
+                rec.Transport = transport ?? string.Empty;
+                rec.HttpStatusCode = httpCode;
+                rec.RawPayload = rawPayload ?? string.Empty;
+                rec.ErrorText = errorText ?? string.Empty;
+                Records[printer.Id] = rec;
+            }
+        }
+
+        public static PrinterDebugRecord Get(string printerId)
+        {
+            if (string.IsNullOrEmpty(printerId)) return null;
+            lock (SyncLock)
+            {
+                PrinterDebugRecord rec;
+                if (Records.TryGetValue(printerId, out rec)) return rec;
+                return null;
+            }
+        }
+
+        private static string HtmlEncode(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return string.Empty;
+            return s.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;").Replace("\"", "&quot;");
+        }
+
+        private static void FlattenJsonObject(object obj, string prefix, List<KeyValuePair<string, string>> rows)
+        {
+            if (obj == null)
+            {
+                rows.Add(new KeyValuePair<string, string>(prefix, "null"));
+                return;
+            }
+
+            Dictionary<string, object> dict = obj as Dictionary<string, object>;
+            if (dict != null)
+            {
+                List<string> keys = new List<string>(dict.Keys);
+                keys.Sort(StringComparer.OrdinalIgnoreCase);
+
+                // Primitive keys first, then nested objects/arrays
+                List<string> nestedKeys = new List<string>();
+                for (int i = 0; i < keys.Count; i++)
+                {
+                    string k = keys[i];
+                    object v = dict[k];
+                    if (v is Dictionary<string, object> || v is object[])
+                    {
+                        nestedKeys.Add(k);
+                    }
+                    else
+                    {
+                        string fullKey = string.IsNullOrEmpty(prefix) ? k : (prefix + "." + k);
+                        string valStr = FormatJsonPrimitive(v);
+                        rows.Add(new KeyValuePair<string, string>(fullKey, valStr));
+                    }
+                }
+                for (int i = 0; i < nestedKeys.Count; i++)
+                {
+                    string k = nestedKeys[i];
+                    string fullKey = string.IsNullOrEmpty(prefix) ? k : (prefix + "." + k);
+                    FlattenJsonObject(dict[k], fullKey, rows);
+                }
+                return;
+            }
+
+            object[] arr = obj as object[];
+            if (arr != null)
+            {
+                if (arr.Length == 0)
+                {
+                    rows.Add(new KeyValuePair<string, string>(prefix, "[]"));
+                }
+                else
+                {
+                    for (int i = 0; i < arr.Length; i++)
+                    {
+                        FlattenJsonObject(arr[i], prefix + "[" + i + "]", rows);
+                    }
+                }
+                return;
+            }
+
+            rows.Add(new KeyValuePair<string, string>(prefix, FormatJsonPrimitive(obj)));
+        }
+
+        private static string FormatJsonPrimitive(object val)
+        {
+            if (val == null) return "null";
+            if (val is bool) return ((bool)val) ? "true" : "false";
+            if (val is double || val is float || val is decimal)
+                return Convert.ToString(val, CultureInfo.InvariantCulture);
+            return val.ToString();
+        }
+
+        private static bool TryParseJsonRows(string rawPayload, out List<KeyValuePair<string, string>> rows)
+        {
+            rows = null;
+            if (string.IsNullOrEmpty(rawPayload)) return false;
+            string trimmed = rawPayload.Trim();
+            if (!trimmed.StartsWith("{") && !trimmed.StartsWith("[")) return false;
+            try
+            {
+                JavaScriptSerializer ser = new JavaScriptSerializer();
+                object parsed = ser.DeserializeObject(trimmed);
+                if (parsed == null) return false;
+                rows = new List<KeyValuePair<string, string>>();
+                FlattenJsonObject(parsed, string.Empty, rows);
+                return rows.Count > 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static string BuildReportHtml(out string clipboardText, out DateTime generatedAt)
+        {
+            DateTime now = DateTime.Now;
+            generatedAt = now;
+
+            PrinterStoreData store = PrinterStorage.Load();
+            AppSettings settings = AppSettings.Load();
+            Rectangle screenBounds = Screen.PrimaryScreen.Bounds;
+
+            bool dark = AppTheme.IsDark;
+            string bg = dark ? "#1e1e1e" : "#f3f3f3";
+            string fg = dark ? "#e8e8e8" : "#1a1a1a";
+            string cardBg = dark ? "#2a2a2a" : "#ffffff";
+            string border = dark ? "#444444" : "#d4d4d4";
+            string subBorder = dark ? "#383838" : "#e6e6e6";
+            string zebraBg = dark ? "#242424" : "#f8f9fa";
+            string muted = dark ? "#aaaaaa" : "#666666";
+            string accent = dark ? "#60a5fa" : "#0078d4";
+            string preBg = dark ? "#161616" : "#f5f6f8";
+            string btnBg = dark ? "#383838" : "#e8e8e8";
+            string btnFg = dark ? "#f3f3f3" : "#1a1a1a";
+
+            StringBuilder txt = new StringBuilder();
+            txt.AppendLine("=== Flash Decompiler Debug Information ===");
+            txt.AppendLine("Generated: " + now.ToString("yyyy-MM-dd HH:mm:ss"));
+            txt.AppendLine("App Version: v" + GitHubUpdater.CurrentVersion);
+            txt.AppendLine("OS Version: " + Environment.OSVersion.ToString() + (Environment.Is64BitOperatingSystem ? " (64-bit)" : " (32-bit)"));
+            txt.AppendLine(".NET Runtime: " + Environment.Version.ToString());
+            txt.AppendLine("Screen: " + screenBounds.Width + "x" + screenBounds.Height);
+            txt.AppendLine("Theme: " + (settings.ThemeMode ?? "system") + " (Dark=" + AppTheme.IsDark + ")");
+            txt.AppendLine("Language: " + (Program.IsRussian ? "ru" : "en"));
+            txt.AppendLine("Saved Printers: " + store.Printers.Count);
+            txt.AppendLine();
+
+            StringBuilder html = new StringBuilder();
+            html.AppendLine("<!DOCTYPE html><html><head><meta charset='utf-8'><title>Flash Decompiler Debug Information</title><style>");
+            html.AppendFormat("body{{font-family:'Segoe UI',sans-serif;background:{0};color:{1};margin:18px;line-height:1.45;font-size:13px;}}\n", bg, fg);
+            html.AppendFormat("h1{{color:{0};border-bottom:1px solid {1};padding-bottom:8px;margin-top:0;font-size:18px;}}\n", accent, border);
+            html.AppendFormat("h2{{color:{0};margin-top:20px;margin-bottom:10px;font-size:15px;}}\n", fg);
+            html.AppendFormat(".card{{background:{0};border:1px solid {1};padding:12px 14px;margin-bottom:14px;}}\n", cardBg, border);
+            html.AppendLine("table{border-collapse:collapse;width:100%;font-size:12.5px;}");
+            html.AppendFormat("td,th{{padding:5px 8px;border-bottom:1px solid {0};vertical-align:top;text-align:left;}}\n", subBorder);
+            html.AppendFormat("td.k{{width:210px;color:{0};font-weight:bold;}}\n", muted);
+            html.AppendFormat(".jtbl{{margin-top:10px;border:1px solid {0};}}\n", border);
+            html.AppendFormat(".jtbl th{{background:{0};color:{1};font-size:12px;}}\n", zebraBg, muted);
+            html.AppendFormat(".jtbl tr.alt td{{background:{0};}}\n", zebraBg);
+            html.AppendLine(".jtbl td.jk{width:240px;font-family:Consolas,monospace;font-size:12px;word-break:break-word;}");
+            html.AppendLine(".jtbl td.jv{font-family:Consolas,monospace;font-size:12px;word-break:break-all;}");
+            html.AppendFormat("pre{{background:{0};border:1px solid {1};padding:10px;overflow-x:auto;font-family:Consolas,monospace;font-size:12px;white-space:pre-wrap;word-break:break-all;margin-top:10px;}}\n", preBg, border);
+            html.AppendLine(".actions{margin-top:10px;}");
+            html.AppendFormat(".btn-raw{{display:inline-block;padding:6px 14px;background:{0};color:{1};border:1px solid {2};text-decoration:none;font-weight:bold;font-size:12px;cursor:pointer;}}\n", btnBg, btnFg, border);
+            html.AppendFormat(".btn-raw:hover{{background:{0};color:#ffffff;border-color:{0};}}\n", accent);
+            html.AppendLine("</style></head><body>");
+
+            html.AppendLine("<h1>Flash Decompiler v" + GitHubUpdater.CurrentVersion + " — Debug Information</h1>");
+            html.AppendLine("<div class='card'><table>");
+            html.AppendLine("<tr><td class='k'>Generated</td><td>" + HtmlEncode(now.ToString("yyyy-MM-dd HH:mm:ss")) + "</td></tr>");
+            html.AppendLine("<tr><td class='k'>Operating System</td><td>" + HtmlEncode(Environment.OSVersion.ToString() + (Environment.Is64BitOperatingSystem ? " (64-bit)" : " (32-bit)")) + "</td></tr>");
+            html.AppendLine("<tr><td class='k'>.NET Framework CLR</td><td>" + HtmlEncode(Environment.Version.ToString()) + "</td></tr>");
+            html.AppendLine("<tr><td class='k'>Screen Resolution</td><td>" + screenBounds.Width + " x " + screenBounds.Height + "</td></tr>");
+            html.AppendLine("<tr><td class='k'>Theme / Language</td><td>" + HtmlEncode((settings.ThemeMode ?? "system") + " (Dark=" + AppTheme.IsDark + ") / " + (Program.IsRussian ? "ru" : "en")) + "</td></tr>");
+            html.AppendLine("<tr><td class='k'>Saved Printers</td><td>" + store.Printers.Count + "</td></tr>");
+            html.AppendLine("</table></div>");
+
+            html.AppendLine("<h2>" + HtmlEncode(Strings.DbgPrintersSectionTitle) + "</h2>");
+            if (store.Printers.Count == 0)
+            {
+                txt.AppendLine("(No printers configured)");
+                html.AppendLine("<div class='card'>No printers configured.</div>");
+            }
+            else
+            {
+                for (int i = 0; i < store.Printers.Count; i++)
+                {
+                    PrinterConfig p = store.Printers[i];
+                    PrinterDebugRecord rec = Get(p.Id);
+                    txt.AppendLine(string.Format("--- Printer #{0}: {1} ({2}) ---", i + 1, p.DisplayNameOnly(), p.IpAddress));
+                    txt.AppendLine("Poll Interval: " + p.PollIntervalSeconds + "s | SN set: " + (!string.IsNullOrEmpty(p.SerialNumber)) + " | CheckCode set: " + (!string.IsNullOrEmpty(p.CheckCode)));
+
+                    html.AppendLine("<div class='card'>");
+                    html.AppendLine("<table>");
+                    html.AppendLine("<tr><td class='k'>Printer #" + (i + 1) + "</td><td><b>" + HtmlEncode(p.DisplayNameOnly()) + "</b> (" + HtmlEncode(p.IpAddress) + ")</td></tr>");
+                    html.AppendLine("<tr><td class='k'>Poll Interval</td><td>" + p.PollIntervalSeconds + " sec</td></tr>");
+
+                    if (rec != null)
+                    {
+                        txt.AppendLine("Last Poll: " + rec.Timestamp.ToString("yyyy-MM-dd HH:mm:ss") + " | Transport: " + rec.Transport + " | HTTP Code: " + rec.HttpStatusCode);
+                        if (!string.IsNullOrEmpty(rec.ErrorText)) txt.AppendLine("Error: " + rec.ErrorText);
+                        txt.AppendLine("Raw Payload:");
+                        txt.AppendLine(string.IsNullOrEmpty(rec.RawPayload) ? "(empty)" : rec.RawPayload);
+
+                        html.AppendLine("<tr><td class='k'>Last Poll</td><td>" + HtmlEncode(rec.Timestamp.ToString("yyyy-MM-dd HH:mm:ss")) + " | " + HtmlEncode(rec.Transport) + " (HTTP " + rec.HttpStatusCode + ")</td></tr>");
+                        if (!string.IsNullOrEmpty(rec.ErrorText))
+                            html.AppendLine("<tr><td class='k'>Error</td><td>" + HtmlEncode(rec.ErrorText) + "</td></tr>");
+                        html.AppendLine("</table>");
+
+                        List<KeyValuePair<string, string>> jsonRows;
+                        if (TryParseJsonRows(rec.RawPayload, out jsonRows))
+                        {
+                            html.AppendLine("<table class='jtbl'>");
+                            html.AppendLine("<tr><th>" + HtmlEncode(Strings.DbgColParameter) + "</th><th>" + HtmlEncode(Strings.DbgColValue) + "</th></tr>");
+                            for (int r = 0; r < jsonRows.Count; r++)
+                            {
+                                string rowCls = (r % 2 == 1) ? " class='alt'" : string.Empty;
+                                html.AppendLine("<tr" + rowCls + "><td class='jk'>" + HtmlEncode(jsonRows[r].Key) + "</td><td class='jv'>" + HtmlEncode(jsonRows[r].Value) + "</td></tr>");
+                            }
+                            html.AppendLine("</table>");
+                        }
+                        else
+                        {
+                            html.AppendLine("<pre>" + HtmlEncode(string.IsNullOrEmpty(rec.RawPayload) ? "(empty)" : rec.RawPayload) + "</pre>");
+                        }
+
+                        if (!string.IsNullOrEmpty(rec.RawPayload))
+                        {
+                            html.AppendLine("<div class='actions'><a class='btn-raw' href='app://copyraw/" + Uri.EscapeDataString(p.Id) + "'>" + HtmlEncode(Strings.BtnCopyRawJson) + "</a></div>");
+                        }
+                    }
+                    else
+                    {
+                        txt.AppendLine("Last Poll: (not polled yet in this session)");
+                        html.AppendLine("<tr><td class='k'>Last Poll</td><td>Not polled yet in this session</td></tr>");
+                        html.AppendLine("</table>");
+                    }
+                    html.AppendLine("</div>");
+                    txt.AppendLine();
+                }
+            }
+
+            html.AppendLine("</body></html>");
+            clipboardText = txt.ToString();
+            return html.ToString();
+        }
+
+        public static string SaveHtmlToAppFolder(string htmlContent, DateTime timestamp)
+        {
+            string fileName = "debug_information_" + timestamp.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture) + ".html";
+            string filePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, fileName);
+            File.WriteAllText(filePath, htmlContent ?? string.Empty, new UTF8Encoding(false));
+            return filePath;
+        }
+    }
+
+    // ========================================================================
+    // Model Thumbnail Extractor (.3mf ZIP, .gcode Base64, Printer HTTP /gcodeThumb)
+    // ========================================================================
+    internal static class ThumbnailHelper
+    {
+        public static byte[] ExtractFromLocalFile(string filePath)
+        {
+            if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath)) return null;
+            string ext = Path.GetExtension(filePath);
+            if (string.Equals(ext, ".3mf", StringComparison.OrdinalIgnoreCase))
+                return ExtractFrom3mf(filePath);
+            if (string.Equals(ext, ".gcode", StringComparison.OrdinalIgnoreCase))
+                return ExtractFromGcode(filePath);
+            return null;
+        }
+
+        private static byte[] ExtractFromGcode(string filePath)
+        {
+            try
+            {
+                byte[] bestBytes = null;
+                using (StreamReader sr = new StreamReader(filePath, Encoding.UTF8))
+                {
+                    bool inThumb = false;
+                    StringBuilder b64 = new StringBuilder();
+                    int lineCount = 0;
+                    string line;
+                    while ((line = sr.ReadLine()) != null && lineCount < 15000)
+                    {
+                        lineCount++;
+                        string trimmed = line.Trim();
+                        if (!inThumb)
+                        {
+                            if (trimmed.StartsWith("; thumbnail begin", StringComparison.OrdinalIgnoreCase) ||
+                                trimmed.StartsWith(";thumbnail begin", StringComparison.OrdinalIgnoreCase))
+                            {
+                                inThumb = true;
+                                b64.Length = 0;
+                            }
+                        }
+                        else
+                        {
+                            if (trimmed.StartsWith("; thumbnail end", StringComparison.OrdinalIgnoreCase) ||
+                                trimmed.StartsWith(";thumbnail end", StringComparison.OrdinalIgnoreCase))
+                            {
+                                inThumb = false;
+                                try
+                                {
+                                    byte[] decoded = Convert.FromBase64String(b64.ToString());
+                                    if (decoded.Length > 32 && (bestBytes == null || decoded.Length > bestBytes.Length))
+                                        bestBytes = decoded;
+                                }
+                                catch { }
+                            }
+                            else if (trimmed.StartsWith(";"))
+                            {
+                                b64.Append(trimmed.Substring(1).Trim());
+                            }
+                        }
+                    }
+                }
+                return bestBytes;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static byte[] ExtractFrom3mf(string filePath)
+        {
+            try
+            {
+                using (FileStream fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    if (fs.Length < 22) return null;
+                    int tailLen = (int)Math.Min(fs.Length, 65557L);
+                    byte[] tail = new byte[tailLen];
+                    fs.Seek(fs.Length - tailLen, SeekOrigin.Begin);
+                    int readTail = fs.Read(tail, 0, tailLen);
+                    int eocdPos = -1;
+                    for (int i = readTail - 22; i >= 0; i--)
+                    {
+                        if (tail[i] == 0x50 && tail[i + 1] == 0x4B && tail[i + 2] == 0x05 && tail[i + 3] == 0x06)
+                        {
+                            eocdPos = i;
+                            break;
+                        }
+                    }
+                    if (eocdPos < 0) return null;
+
+                    uint cdSize = BitConverter.ToUInt32(tail, eocdPos + 12);
+                    uint cdOffset = BitConverter.ToUInt32(tail, eocdPos + 16);
+                    if (cdSize == 0 || (long)cdOffset + (long)cdSize > fs.Length) return null;
+
+                    fs.Seek(cdOffset, SeekOrigin.Begin);
+                    byte[] cd = new byte[cdSize];
+                    int cdRead = 0;
+                    while (cdRead < (int)cdSize)
+                    {
+                        int n = fs.Read(cd, cdRead, (int)cdSize - cdRead);
+                        if (n <= 0) break;
+                        cdRead += n;
+                    }
+
+                    uint bestScore = 0;
+                    ushort bestMethod = 0;
+                    uint bestCompSize = 0;
+                    uint bestLocalOffset = 0;
+
+                    int pos = 0;
+                    while (pos + 46 <= cdRead)
+                    {
+                        if (cd[pos] != 0x50 || cd[pos + 1] != 0x4B || cd[pos + 2] != 0x01 || cd[pos + 3] != 0x02)
+                            break;
+
+                        ushort method = BitConverter.ToUInt16(cd, pos + 10);
+                        uint compSize = BitConverter.ToUInt32(cd, pos + 20);
+                        uint uncompSize = BitConverter.ToUInt32(cd, pos + 24);
+                        ushort nameLen = BitConverter.ToUInt16(cd, pos + 28);
+                        ushort extraLen = BitConverter.ToUInt16(cd, pos + 30);
+                        ushort commentLen = BitConverter.ToUInt16(cd, pos + 32);
+                        uint localOffset = BitConverter.ToUInt32(cd, pos + 42);
+
+                        if (pos + 46 + nameLen > cdRead) break;
+                        string entryName = Encoding.UTF8.GetString(cd, pos + 46, nameLen);
+
+                        if ((method == 0 || method == 8) && compSize > 0 && uncompSize < 10 * 1024 * 1024 &&
+                            entryName.EndsWith(".png", StringComparison.OrdinalIgnoreCase) &&
+                            entryName.IndexOf("no_light", StringComparison.OrdinalIgnoreCase) < 0 &&
+                            entryName.IndexOf("top_", StringComparison.OrdinalIgnoreCase) < 0)
+                        {
+                            uint score = uncompSize;
+                            if (entryName.IndexOf("plate_", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                entryName.IndexOf("thumbnail", StringComparison.OrdinalIgnoreCase) >= 0)
+                            {
+                                score += 5000000u;
+                            }
+                            if (score > bestScore)
+                            {
+                                bestScore = score;
+                                bestMethod = method;
+                                bestCompSize = compSize;
+                                bestLocalOffset = localOffset;
+                            }
+                        }
+
+                        pos += 46 + nameLen + extraLen + commentLen;
+                    }
+
+                    if (bestScore == 0) return null;
+
+                    fs.Seek(bestLocalOffset, SeekOrigin.Begin);
+                    byte[] lh = new byte[30];
+                    if (fs.Read(lh, 0, 30) != 30) return null;
+                    ushort lhNameLen = BitConverter.ToUInt16(lh, 26);
+                    ushort lhExtraLen = BitConverter.ToUInt16(lh, 28);
+                    fs.Seek(bestLocalOffset + 30 + lhNameLen + lhExtraLen, SeekOrigin.Begin);
+
+                    byte[] compData = new byte[bestCompSize];
+                    int r = 0;
+                    while (r < (int)bestCompSize)
+                    {
+                        int n = fs.Read(compData, r, (int)bestCompSize - r);
+                        if (n <= 0) break;
+                        r += n;
+                    }
+
+                    if (bestMethod == 0) return compData;
+                    using (MemoryStream inMs = new MemoryStream(compData))
+                    using (DeflateStream ds = new DeflateStream(inMs, CompressionMode.Decompress))
+                    using (MemoryStream outMs = new MemoryStream())
+                    {
+                        byte[] buf = new byte[8192];
+                        int n;
+                        while ((n = ds.Read(buf, 0, buf.Length)) > 0) outMs.Write(buf, 0, n);
+                        return outMs.ToArray();
+                    }
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
     }
 
     // ========================================================================
@@ -728,6 +1216,7 @@ namespace FlashDecompiler
             int httpCode;
             if (TryHttpPostDetail(ip, serial, code, out httpCode, out httpPayload))
             {
+                DebugStore.Record(printer, "HTTP :8898", httpCode, httpPayload, string.Empty);
                 if (ParseHttpDetailJson(httpPayload, result))
                 {
                     result.Connected = true;
@@ -747,15 +1236,157 @@ namespace FlashDecompiler
                 }
             }
 
-            if (TryFetchLegacyTcpStatus(ip, result))
+            string tcpRaw;
+            if (TryFetchLegacyTcpStatus(ip, result, out tcpRaw))
             {
+                DebugStore.Record(printer, "TCP :8899", 200, tcpRaw, string.Empty);
                 result.Connected = true;
                 return result;
             }
 
+            DebugStore.Record(printer, "HTTP :8898 / TCP :8899", httpCode, httpPayload, "Offline or unreachable");
             result.Connected = false;
             result.Status = "offline";
             return result;
+        }
+
+        // Tests connection and credentials (IP, Serial Number, Check Code) when saving a printer
+        public static PrinterTestResult TestPrinterConnection(PrinterConfig printer)
+        {
+            PrinterTestResult res = new PrinterTestResult();
+            if (printer == null || string.IsNullOrEmpty(printer.IpAddress))
+            {
+                res.Ok = false;
+                res.ErrorCode = -1;
+                res.UserMessage = Strings.MsgInvalidIp;
+                return res;
+            }
+
+            string ip = printer.IpAddress.Trim();
+            string serial = (printer.SerialNumber ?? string.Empty).Trim();
+            string code = (printer.CheckCode ?? string.Empty).Trim();
+
+            string httpPayload;
+            int httpCode;
+            if (TryHttpPostDetail(ip, serial, code, out httpCode, out httpPayload))
+            {
+                DebugStore.Record(printer, "HTTP :8898 (Test)", httpCode, httpPayload, string.Empty);
+                try
+                {
+                    JavaScriptSerializer ser = new JavaScriptSerializer();
+                    Dictionary<string, object> root = ser.DeserializeObject(httpPayload) as Dictionary<string, object>;
+                    if (root != null)
+                    {
+                        int? apiCode = GetJsonInt(root, "code");
+                        string apiMsg = GetJsonString(root, "message");
+                        if (string.IsNullOrEmpty(apiMsg)) apiMsg = GetJsonString(root, "msg");
+
+                        if (apiCode.HasValue && apiCode.Value != 0)
+                        {
+                            res.Ok = false;
+                            res.Transport = "HTTP :8898";
+                            res.ErrorCode = apiCode.Value;
+                            res.RawMessage = apiMsg;
+                            res.UserMessage = Strings.FormatPrinterAuthError(apiCode.Value, apiMsg);
+                            return res;
+                        }
+
+                        PrinterTelemetry t = new PrinterTelemetry();
+                        ParseHttpDetailJson(httpPayload, t);
+                        res.Ok = true;
+                        res.Transport = "HTTP :8898";
+                        res.DetectedName = t.PrinterName;
+                        res.UserMessage = Strings.FormatPrinterTestSuccess(t.PrinterName, t.NozzleTemp, t.BedTemp);
+                        return res;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    res.Ok = false;
+                    res.Transport = "HTTP :8898";
+                    res.ErrorCode = httpCode;
+                    res.RawMessage = ex.Message;
+                    res.UserMessage = Strings.FormatPrinterParseError(httpCode, ex.Message);
+                    return res;
+                }
+            }
+            else if (httpCode > 0)
+            {
+                DebugStore.Record(printer, "HTTP :8898 (Test)", httpCode, httpPayload, "HTTP " + httpCode);
+                res.Ok = false;
+                res.Transport = "HTTP :8898";
+                res.ErrorCode = httpCode;
+                res.RawMessage = httpPayload;
+                res.UserMessage = Strings.FormatPrinterHttpError(httpCode);
+                return res;
+            }
+
+            // Fallback to Legacy TCP :8899
+            PrinterTelemetry tcpTel = new PrinterTelemetry();
+            string tcpRaw;
+            if (TryFetchLegacyTcpStatus(ip, tcpTel, out tcpRaw))
+            {
+                DebugStore.Record(printer, "TCP :8899 (Test)", 200, tcpRaw, string.Empty);
+                res.Ok = true;
+                res.Transport = "TCP :8899";
+                res.DetectedName = tcpTel.PrinterName;
+                res.UserMessage = Strings.FormatPrinterTestSuccess(tcpTel.PrinterName, tcpTel.NozzleTemp, tcpTel.BedTemp);
+                return res;
+            }
+
+            DebugStore.Record(printer, "HTTP :8898 / TCP :8899 (Test)", httpCode, httpPayload, "Connection failed");
+            res.Ok = false;
+            res.ErrorCode = 0;
+            res.UserMessage = Strings.FormatPrinterOfflineError(ip);
+            return res;
+        }
+
+        public static byte[] FetchThumbnailFromPrinter(PrinterConfig printer, string fileName)
+        {
+            if (printer == null || string.IsNullOrEmpty(printer.IpAddress) || string.IsNullOrEmpty(fileName)) return null;
+            try
+            {
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(string.Format("http://{0}:{1}/gcodeThumb", printer.IpAddress.Trim(), HttpPort));
+                req.Method = "POST";
+                req.KeepAlive = false;
+                req.Timeout = 12000;
+                req.ReadWriteTimeout = 15000;
+                req.ContentType = "application/json; charset=UTF-8";
+                req.Accept = "application/json";
+                req.ServicePoint.Expect100Continue = false;
+
+                JavaScriptSerializer ser = new JavaScriptSerializer();
+                Dictionary<string, object> bodyObj = new Dictionary<string, object>();
+                bodyObj["serialNumber"] = (printer.SerialNumber ?? string.Empty).Trim();
+                bodyObj["checkCode"] = (printer.CheckCode ?? string.Empty).Trim();
+                bodyObj["fileName"] = fileName;
+                byte[] bodyBytes = Encoding.UTF8.GetBytes(ser.Serialize(bodyObj));
+                req.ContentLength = bodyBytes.Length;
+
+                using (Stream reqStream = req.GetRequestStream()) reqStream.Write(bodyBytes, 0, bodyBytes.Length);
+
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (Stream respStream = resp.GetResponseStream())
+                using (StreamReader sr = new StreamReader(respStream, Encoding.UTF8))
+                {
+                    if ((int)resp.StatusCode >= 200 && (int)resp.StatusCode < 300)
+                    {
+                        string raw = sr.ReadToEnd();
+                        Dictionary<string, object> obj = ser.DeserializeObject(raw) as Dictionary<string, object>;
+                        if (obj != null)
+                        {
+                            string b64 = GetJsonString(obj, "imageData");
+                            if (!string.IsNullOrEmpty(b64)) return Convert.FromBase64String(b64);
+                        }
+                    }
+                }
+            }
+            catch (WebException wex)
+            {
+                if (wex.Response != null) { try { wex.Response.Close(); } catch { } }
+            }
+            catch { }
+            return null;
         }
 
         public static CommandResult SendControlCommand(PrinterConfig printer, string action)
@@ -935,6 +1566,16 @@ namespace FlashDecompiler
                 Dictionary<string, object> root = ser.DeserializeObject(json) as Dictionary<string, object>;
                 if (root == null) return false;
 
+                int? rootCode = GetJsonInt(root, "code");
+                if (rootCode.HasValue && rootCode.Value != 0)
+                {
+                    string apiMsg = GetJsonString(root, "message");
+                    if (string.IsNullOrEmpty(apiMsg)) apiMsg = GetJsonString(root, "msg");
+                    t.Status = "error";
+                    t.ErrorMessage = string.Format("API {0}{1}", rootCode.Value, string.IsNullOrEmpty(apiMsg) ? string.Empty : (": " + apiMsg));
+                    return true;
+                }
+
                 Dictionary<string, object> d = root;
                 object detailObj;
                 if (root.TryGetValue("detail", out detailObj) && detailObj is Dictionary<string, object>)
@@ -945,7 +1586,15 @@ namespace FlashDecompiler
                 t.PrinterName = name;
 
                 string rawStatus = GetJsonString(d, "status").ToLowerInvariant();
-                if (rawStatus.Contains("print") || rawStatus == "building") t.Status = "printing";
+                if (string.IsNullOrEmpty(rawStatus)) rawStatus = GetJsonString(d, "machineStatus").ToLowerInvariant();
+                if (string.IsNullOrEmpty(rawStatus)) rawStatus = GetJsonString(d, "printStatus").ToLowerInvariant();
+
+                if (rawStatus.Contains("print") || rawStatus.Contains("build") || rawStatus.Contains("busy") ||
+                    rawStatus.Contains("heat") || rawStatus.Contains("calibrat") || rawStatus.Contains("level") ||
+                    rawStatus.Contains("work") || rawStatus.Contains("run"))
+                {
+                    t.Status = "printing";
+                }
                 else if (rawStatus.Contains("pause")) t.Status = "paused";
                 else if (rawStatus.Contains("complet") || rawStatus == "done") t.Status = "completed";
                 else if (rawStatus.Contains("err") || rawStatus.Contains("fail")) t.Status = "error";
@@ -985,6 +1634,21 @@ namespace FlashDecompiler
                 t.NozzleTarget = GetJsonDoubleFirst(d, "rightTargetTemp", "nozzleTargetTemp", "leftTargetTemp", "extruderTargetTemp");
                 t.BedTemp = GetJsonDoubleFirst(d, "platTemp", "bedTemp");
                 t.BedTarget = GetJsonDoubleFirst(d, "platTargetTemp", "bedTargetTemp");
+
+                string camUrl = GetJsonString(d, "cameraStreamUrl");
+                if (string.IsNullOrEmpty(camUrl)) camUrl = GetJsonString(d, "cameraUrl");
+                t.CameraStreamUrl = camUrl;
+
+                if (t.Status == "ready" && !string.IsNullOrEmpty(t.FileName))
+                {
+                    bool hasActiveProgress = (t.ProgressPercent.HasValue && t.ProgressPercent.Value > 0.0 && t.ProgressPercent.Value < 100.0);
+                    bool hasActiveLayer = (t.CurrentLayer.HasValue && t.CurrentLayer.Value > 0 && t.TotalLayers.HasValue && t.CurrentLayer.Value < t.TotalLayers.Value);
+                    bool hasRemaining = (t.RemainingSeconds.HasValue && t.RemainingSeconds.Value > 0);
+                    if (hasActiveProgress || hasActiveLayer || hasRemaining)
+                    {
+                        t.Status = "printing";
+                    }
+                }
 
                 return true;
             }
@@ -1068,8 +1732,9 @@ namespace FlashDecompiler
             return false;
         }
 
-        private static bool TryFetchLegacyTcpStatus(string ip, PrinterTelemetry t)
+        private static bool TryFetchLegacyTcpStatus(string ip, PrinterTelemetry t, out string rawLog)
         {
+            rawLog = string.Empty;
             try
             {
                 using (TcpClient client = new TcpClient())
@@ -1128,13 +1793,28 @@ namespace FlashDecompiler
                             if (int.TryParse(ly.Groups[2].Value, out l2)) t.TotalLayers = l2;
                         }
 
-                        if (m119.IndexOf("BUILDING_FROM_SD", StringComparison.OrdinalIgnoreCase) >= 0) t.Status = "printing";
+                        rawLog = "M115:\n" + m115 + "\nM105:\n" + m105 + "\nM27:\n" + m27 + "\nM119:\n" + m119;
+
+                        if (m119.IndexOf("BUILDING", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            m119.IndexOf("PRINTING", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            m119.IndexOf("HEATING", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            m119.IndexOf("BUSY", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            t.Status = "printing";
+                        }
                         else if (m119.IndexOf("PAUSED", StringComparison.OrdinalIgnoreCase) >= 0) t.Status = "paused";
                         else if (m119.IndexOf("COMPLETED", StringComparison.OrdinalIgnoreCase) >= 0) t.Status = "completed";
                         else t.Status = "ready";
 
                         Match cf = Regex.Match(m119, @"CurrentFile:\s*(.+)");
                         if (cf.Success) t.FileName = cf.Groups[1].Value.Trim();
+
+                        if (t.Status == "ready" && !string.IsNullOrEmpty(t.FileName) &&
+                            ((t.ProgressPercent.HasValue && t.ProgressPercent.Value > 0.0 && t.ProgressPercent.Value < 100.0) ||
+                             (t.CurrentLayer.HasValue && t.CurrentLayer.Value > 0)))
+                        {
+                            t.Status = "printing";
+                        }
 
                         return true;
                     }
@@ -2286,7 +2966,10 @@ namespace FlashDecompiler
         private Panel dropPanel;
         private Label dropLabel;
         private FlatRectButton convertButton;
+        private FlatRectButton previewButton;
+        private FlatRectButton cameraButton;
         private FlatRectButton printButton;
+        private byte[] localThumbnailBytes;
         private CheckBox chkPrintNow;
         private CheckBox chkLeveling;
         private SlimProgressBar uploadProgressBar;
@@ -2361,7 +3044,7 @@ namespace FlashDecompiler
         private void InitializeUI()
         {
             const int contentWidth = 480;
-            const int idealHeight = 520;
+            const int idealHeight = 576;
             int maxScreenHeight = Screen.PrimaryScreen.WorkingArea.Height - 40;
             int initialHeight = Math.Min(idealHeight, Math.Max(400, maxScreenHeight));
 
@@ -2520,10 +3203,13 @@ namespace FlashDecompiler
             dropPanel.Controls.Add(dropLabel);
             scrollContainer.Controls.Add(dropPanel);
 
-            // 3. Action Buttons (Convert & Print)
+            // 3. Action Buttons: Convert (left) + Preview (right), then Camera (full width)
+            int splitGap = 8;
+            int halfBtnW = (wFull - splitGap) / 2;
+
             convertButton = new FlatRectButton();
             convertButton.Location = new Point(padX, 120);
-            convertButton.Size = new Size(wFull, 32);
+            convertButton.Size = new Size(halfBtnW, 32);
             convertButton.TabIndex = 3;
             convertButton.Font = new Font("Segoe UI", 9.5F, FontStyle.Bold);
             convertButton.BackColor = AppTheme.AccentBlue;
@@ -2532,16 +3218,25 @@ namespace FlashDecompiler
             convertButton.Click += ConvertButton_Click;
             scrollContainer.Controls.Add(convertButton);
 
-            printButton = new FlatRectButton();
-            printButton.Location = new Point(padX, 158);
-            printButton.Size = new Size(wFull, 32);
-            printButton.TabIndex = 4;
-            printButton.Font = new Font("Segoe UI", 9.5F, FontStyle.Bold);
-            printButton.BackColor = AppTheme.AccentGreen;
-            printButton.ForeColor = Color.White;
-            printButton.Enabled = false;
-            printButton.Click += PrintButton_Click;
-            scrollContainer.Controls.Add(printButton);
+            previewButton = new FlatRectButton();
+            previewButton.Location = new Point(padX + halfBtnW + splitGap, 120);
+            previewButton.Size = new Size(wFull - halfBtnW - splitGap, 32);
+            previewButton.TabIndex = 4;
+            previewButton.Font = new Font("Segoe UI", 9.5F, FontStyle.Bold);
+            previewButton.DrawBorder = true;
+            previewButton.Enabled = false;
+            previewButton.Click += PreviewButton_Click;
+            scrollContainer.Controls.Add(previewButton);
+
+            cameraButton = new FlatRectButton();
+            cameraButton.Location = new Point(padX, 158);
+            cameraButton.Size = new Size(wFull, 32);
+            cameraButton.TabIndex = 5;
+            cameraButton.Font = new Font("Segoe UI", 9.5F, FontStyle.Bold);
+            cameraButton.DrawBorder = true;
+            cameraButton.Enabled = false;
+            cameraButton.Click += CameraButton_Click;
+            scrollContainer.Controls.Add(cameraButton);
 
             // 4. Print Options & Upload Progress
             chkPrintNow = new CheckBox();
@@ -2756,8 +3451,21 @@ namespace FlashDecompiler
             btnStop.Click += BtnStop_Click;
             scrollContainer.Controls.Add(btnStop);
 
+            int row5Y = row4Y + 42;
+
+            printButton = new FlatRectButton();
+            printButton.Location = new Point(startX, row5Y);
+            printButton.Size = new Size(wFull, 51);
+            printButton.TabIndex = 9;
+            printButton.Font = new Font("Segoe UI", 11F, FontStyle.Bold);
+            printButton.BackColor = AppTheme.AccentGreen;
+            printButton.ForeColor = Color.White;
+            printButton.Enabled = false;
+            printButton.Click += PrintButton_Click;
+            scrollContainer.Controls.Add(printButton);
+
             Panel bottomSpacer = new Panel();
-            bottomSpacer.Location = new Point(startX, row4Y + 38);
+            bottomSpacer.Location = new Point(startX, row5Y + 56);
             bottomSpacer.Size = new Size(10, 8);
             scrollContainer.Controls.Add(bottomSpacer);
         }
@@ -2809,6 +3517,10 @@ namespace FlashDecompiler
             lblCardBedTitle.ForeColor = AppTheme.TextMuted;
             lblCardBedVal.ForeColor = AppTheme.TextPrimary;
 
+            previewButton.BackColor = AppTheme.SecondaryBtnBg;
+            previewButton.ForeColor = AppTheme.SecondaryBtnText;
+            cameraButton.BackColor = AppTheme.SecondaryBtnBg;
+            cameraButton.ForeColor = AppTheme.SecondaryBtnText;
             btnPause.BackColor = AppTheme.SecondaryBtnBg;
             btnPause.ForeColor = AppTheme.SecondaryBtnText;
 
@@ -2831,6 +3543,8 @@ namespace FlashDecompiler
             mainTip.SetToolTip(dropPanel, Strings.TipDropZone);
             mainTip.SetToolTip(dropLabel, Strings.TipDropZone);
             mainTip.SetToolTip(convertButton, Strings.TipConvertBtn);
+            mainTip.SetToolTip(previewButton, Strings.TipPreviewBtn);
+            mainTip.SetToolTip(cameraButton, Strings.TipCameraBtn);
             mainTip.SetToolTip(printButton, Strings.TipPrintBtn);
             mainTip.SetToolTip(chkPrintNow, Strings.TipPrintNow);
             mainTip.SetToolTip(chkLeveling, Strings.TooltipLeveling);
@@ -3160,6 +3874,7 @@ namespace FlashDecompiler
             btnPause.Text = (t.Status == "paused") ? Strings.BtnResume : Strings.BtnPause;
             btnPause.Enabled = (isActiveJob && !isUploading && !isSendingCommand);
             btnStop.Enabled = (isActiveJob && !isUploading && !isSendingCommand);
+            UpdateActionButtonsState();
         }
 
         private void ScheduleStatusClear()
@@ -3256,6 +3971,8 @@ namespace FlashDecompiler
             lblNoPrintersPrompt.Text = Strings.PromptAddPrinter;
             btnTopAction.Text = (printerStore.Printers.Count == 0) ? Strings.BtnAdd : Strings.BtnRefresh;
             convertButton.Text = Strings.BtnConvert;
+            previewButton.Text = Strings.BtnPreview;
+            cameraButton.Text = Strings.BtnCamera;
             printButton.Text = Strings.BtnPrint;
             chkPrintNow.Text = Strings.ChkPrintNow;
             chkLeveling.Text = Strings.ChkLeveling;
@@ -3371,6 +4088,7 @@ namespace FlashDecompiler
             }
 
             selectedFilePath = path;
+            localThumbnailBytes = ThumbnailHelper.ExtractFromLocalFile(path);
             dropLabel.ForeColor = AppTheme.TextPrimary;
             dropLabel.Text = string.Format("{0}\n{1}", Strings.DropZoneSelectedPrefix, Path.GetFileName(path));
             statusClearTimer.Stop();
@@ -3389,8 +4107,73 @@ namespace FlashDecompiler
             convertButton.Enabled = (!isUploading && isGcode);
             convertButton.BackColor = AppTheme.AccentBlue;
 
+            bool hasActivePrinterFile = (lastTelemetry != null && lastTelemetry.Connected && !string.IsNullOrEmpty(lastTelemetry.FileName) &&
+                                         (lastTelemetry.Status == "printing" || lastTelemetry.Status == "paused"));
+            previewButton.Enabled = (!isUploading && (localThumbnailBytes != null || hasActivePrinterFile));
+            previewButton.BackColor = AppTheme.SecondaryBtnBg;
+            previewButton.ForeColor = AppTheme.SecondaryBtnText;
+
+            bool hasCamera = (lastTelemetry != null && lastTelemetry.Connected &&
+                              !string.IsNullOrEmpty(lastTelemetry.CameraStreamUrl) &&
+                              CameraBrowserHelper.IsAvailable());
+            cameraButton.Enabled = (!isUploading && hasCamera);
+            cameraButton.BackColor = AppTheme.SecondaryBtnBg;
+            cameraButton.ForeColor = AppTheme.SecondaryBtnText;
+
             printButton.Enabled = (!isUploading && hasFile && hasPrinter);
             printButton.BackColor = AppTheme.AccentGreen;
+        }
+
+        private void CameraButton_Click(object sender, EventArgs e)
+        {
+            if (lastTelemetry == null || string.IsNullOrEmpty(lastTelemetry.CameraStreamUrl)) return;
+            if (!CameraBrowserHelper.OpenCameraPopup(lastTelemetry.CameraStreamUrl))
+            {
+                SystemSounds.Hand.Play();
+                MessageBox.Show(Strings.MsgCameraError, Strings.TitleError, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
+        private void PreviewButton_Click(object sender, EventArgs e)
+        {
+            if (localThumbnailBytes != null)
+            {
+                using (PreviewForm pf = new PreviewForm(localThumbnailBytes, Path.GetFileName(selectedFilePath), this.Icon))
+                {
+                    pf.ShowDialog(this);
+                }
+                return;
+            }
+
+            PrinterConfig printer = GetSelectedPrinter();
+            if (printer != null && lastTelemetry != null && lastTelemetry.Connected && !string.IsNullOrEmpty(lastTelemetry.FileName))
+            {
+                string activeFile = lastTelemetry.FileName;
+                previewButton.Enabled = false;
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    byte[] remoteBytes = FlashForgeClient.FetchThumbnailFromPrinter(printer, activeFile);
+                    if (!this.IsDisposed && this.IsHandleCreated)
+                    {
+                        this.BeginInvoke(new Action(delegate
+                        {
+                            UpdateActionButtonsState();
+                            if (remoteBytes != null && remoteBytes.Length > 32)
+                            {
+                                using (PreviewForm pf = new PreviewForm(remoteBytes, activeFile, this.Icon))
+                                {
+                                    pf.ShowDialog(this);
+                                }
+                            }
+                            else
+                            {
+                                SystemSounds.Hand.Play();
+                                MessageBox.Show(Strings.MsgNoThumbnail, Strings.TitleError, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                            }
+                        }));
+                    }
+                });
+            }
         }
 
         private void ConvertButton_Click(object sender, EventArgs e)
@@ -3706,6 +4489,57 @@ namespace FlashDecompiler
 
             int idx = store.Printers.IndexOf(p);
             RefreshList(idx);
+
+            // Test printer connection & credentials asynchronously
+            PrinterConfig snapshot = new PrinterConfig
+            {
+                Id = p.Id,
+                Name = p.Name,
+                IpAddress = p.IpAddress,
+                SerialNumber = p.SerialNumber,
+                CheckCode = p.CheckCode,
+                PollIntervalSeconds = p.PollIntervalSeconds
+            };
+
+            btnSaveItem.Enabled = false;
+            btnSaveItem.Text = Strings.BtnTestingPrinter;
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                PrinterTestResult testRes = FlashForgeClient.TestPrinterConnection(snapshot);
+                if (!this.IsDisposed && this.IsHandleCreated)
+                {
+                    this.BeginInvoke(new Action(delegate
+                    {
+                        btnSaveItem.Enabled = true;
+                        btnSaveItem.Text = Strings.BtnSavePrinter;
+
+                        if (testRes.Ok)
+                        {
+                            if (string.IsNullOrEmpty(p.Name) && !string.IsNullOrEmpty(testRes.DetectedName))
+                            {
+                                p.Name = testRes.DetectedName;
+                                RefreshList(store.Printers.IndexOf(p));
+                            }
+                            SystemSounds.Asterisk.Play();
+                            MessageBox.Show(
+                                testRes.UserMessage,
+                                Strings.TitlePrinterTestOk,
+                                MessageBoxButtons.OK,
+                                MessageBoxIcon.Information);
+                        }
+                        else
+                        {
+                            SystemSounds.Hand.Play();
+                            MessageBox.Show(
+                                testRes.UserMessage,
+                                Strings.TitlePrinterTestError,
+                                MessageBoxButtons.OK,
+                                MessageBoxIcon.Warning);
+                        }
+                    }));
+                }
+            });
         }
 
         private void BtnDelete_Click(object sender, EventArgs e)
@@ -4043,6 +4877,364 @@ namespace FlashDecompiler
     }
 
     // ========================================================================
+    // Model Thumbnail Preview Dialog (640x480 on Black Background)
+    // ========================================================================
+    internal class PreviewForm : Form
+    {
+        private PictureBox pictureBox;
+
+        public PreviewForm(byte[] imageBytes, string fileName, Icon parentIcon)
+        {
+            this.Text = string.Format("{0} — {1}", Strings.BtnPreview, fileName ?? string.Empty);
+            this.ClientSize = new Size(640, 480);
+            this.MinimumSize = new Size(320, 240);
+            this.StartPosition = FormStartPosition.CenterParent;
+            this.BackColor = Color.Black;
+            if (parentIcon != null) this.Icon = parentIcon;
+
+            pictureBox = new PictureBox();
+            pictureBox.Dock = DockStyle.Fill;
+            pictureBox.BackColor = Color.Black;
+            pictureBox.SizeMode = PictureBoxSizeMode.Zoom;
+            this.Controls.Add(pictureBox);
+
+            try
+            {
+                using (MemoryStream ms = new MemoryStream(imageBytes))
+                {
+                    pictureBox.Image = new Bitmap(ms);
+                }
+            }
+            catch { }
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            AppTheme.ApplyTitleBarTheme(this);
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            if (pictureBox != null && pictureBox.Image != null)
+            {
+                pictureBox.Image.Dispose();
+                pictureBox.Image = null;
+            }
+            base.OnFormClosed(e);
+        }
+    }
+
+    // ========================================================================
+    // System Browser Helper for Live MJPEG Camera Popup (Edge / Chrome --app)
+    // ========================================================================
+    internal static class CameraBrowserHelper
+    {
+        private static bool initialized;
+        private static string cachedBrowserPath;
+
+        public static string FindSupportedBrowser()
+        {
+            if (initialized) return cachedBrowserPath;
+            initialized = true;
+
+            string[] candidates = new string[]
+            {
+                // Microsoft Edge (preinstalled on Windows 10 / 11)
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), @"Microsoft\Edge\Application\msedge.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"Microsoft\Edge\Application\msedge.exe"),
+                // Google Chrome
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"Google\Chrome\Application\chrome.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), @"Google\Chrome\Application\chrome.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Google\Chrome\Application\chrome.exe")
+            };
+
+            for (int i = 0; i < candidates.Length; i++)
+            {
+                if (!string.IsNullOrEmpty(candidates[i]) && File.Exists(candidates[i]))
+                {
+                    cachedBrowserPath = candidates[i];
+                    return cachedBrowserPath;
+                }
+            }
+
+            // Fallback: check Windows Registry App Paths for msedge.exe and chrome.exe
+            string[] regNames = new string[] { "msedge.exe", "chrome.exe" };
+            for (int i = 0; i < regNames.Length; i++)
+            {
+                string regPath = TryGetAppPathFromRegistry(regNames[i]);
+                if (!string.IsNullOrEmpty(regPath) && File.Exists(regPath))
+                {
+                    cachedBrowserPath = regPath;
+                    return cachedBrowserPath;
+                }
+            }
+
+            cachedBrowserPath = null;
+            return null;
+        }
+
+        private static string TryGetAppPathFromRegistry(string exeName)
+        {
+            string subKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\" + exeName;
+            try
+            {
+                using (RegistryKey key = Registry.LocalMachine.OpenSubKey(subKey, false))
+                {
+                    if (key != null)
+                    {
+                        object val = key.GetValue(string.Empty);
+                        if (val != null) return val.ToString().Trim('"', ' ');
+                    }
+                }
+            }
+            catch { }
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(subKey, false))
+                {
+                    if (key != null)
+                    {
+                        object val = key.GetValue(string.Empty);
+                        if (val != null) return val.ToString().Trim('"', ' ');
+                    }
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        public static bool IsAvailable()
+        {
+            return !string.IsNullOrEmpty(FindSupportedBrowser());
+        }
+
+        public static bool OpenCameraPopup(string mjpegUrl)
+        {
+            string browserPath = FindSupportedBrowser();
+            if (string.IsNullOrEmpty(browserPath) || string.IsNullOrEmpty(mjpegUrl)) return false;
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = browserPath;
+                psi.Arguments = string.Format("--app=\"{0}\" --window-size=640,480", mjpegUrl);
+                psi.UseShellExecute = false;
+                Process.Start(psi);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+    }
+
+    // ========================================================================
+    // Debug Information Viewer Dialog (Built-in WebBrowser + Copy + Save)
+    // ========================================================================
+    internal class DebugInfoForm : Form
+    {
+        private WebBrowser browser;
+        private string reportHtml;
+        private string reportClipboardText;
+        private DateTime generatedAt;
+
+        public DebugInfoForm(Icon parentIcon)
+        {
+            reportHtml = DebugStore.BuildReportHtml(out reportClipboardText, out generatedAt);
+
+            int maxH = Screen.PrimaryScreen.WorkingArea.Height - 60;
+            this.Text = Strings.TitleDebugWindow;
+            this.ClientSize = new Size(720, Math.Min(580, Math.Max(420, maxH)));
+            this.MinimumSize = new Size(520, 380);
+            this.StartPosition = FormStartPosition.CenterParent;
+            this.BackColor = AppTheme.WindowBg;
+            this.ForeColor = AppTheme.TextPrimary;
+            if (parentIcon != null) this.Icon = parentIcon;
+
+            browser = new WebBrowser();
+            browser.Dock = DockStyle.Fill;
+            browser.IsWebBrowserContextMenuEnabled = true;
+            browser.AllowWebBrowserDrop = false;
+            browser.Navigating += delegate(object s, WebBrowserNavigatingEventArgs e)
+            {
+                if (e.Url != null && string.Equals(e.Url.Scheme, "app", StringComparison.OrdinalIgnoreCase))
+                {
+                    e.Cancel = true;
+                    if (string.Equals(e.Url.Host, "copyraw", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string pid = Uri.UnescapeDataString((e.Url.AbsolutePath ?? string.Empty).Trim('/'));
+                        PrinterDebugRecord rec = DebugStore.Get(pid);
+                        if (rec != null && !string.IsNullOrEmpty(rec.RawPayload))
+                        {
+                            try
+                            {
+                                Clipboard.SetText(rec.RawPayload);
+                                SystemSounds.Asterisk.Play();
+                                MessageBox.Show(
+                                    string.Format(Strings.MsgRawJsonCopiedFormat, rec.PrinterName),
+                                    Strings.TitleDebugWindow,
+                                    MessageBoxButtons.OK,
+                                    MessageBoxIcon.Information);
+                            }
+                            catch (Exception ex)
+                            {
+                                SystemSounds.Hand.Play();
+                                MessageBox.Show(ex.Message, Strings.TitleError, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                            }
+                        }
+                    }
+                }
+            };
+            browser.DocumentText = reportHtml;
+
+            Panel bottomPanel = new Panel();
+            bottomPanel.Dock = DockStyle.Bottom;
+            bottomPanel.Height = 52;
+            bottomPanel.BackColor = AppTheme.WindowBg;
+
+            FlatRectButton btnCopy = new FlatRectButton();
+            btnCopy.Text = Strings.BtnCopy;
+            btnCopy.Size = new Size(124, 32);
+            btnCopy.Location = new Point(14, 10);
+            btnCopy.BackColor = AppTheme.SecondaryBtnBg;
+            btnCopy.ForeColor = AppTheme.SecondaryBtnText;
+            btnCopy.DrawBorder = true;
+            btnCopy.Click += delegate
+            {
+                try
+                {
+                    if (!string.IsNullOrEmpty(reportClipboardText))
+                    {
+                        Clipboard.SetText(reportClipboardText);
+                    }
+                    SystemSounds.Asterisk.Play();
+                    MessageBox.Show(Strings.MsgDebugCopied, Strings.TitleDebugWindow, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
+                catch (Exception ex)
+                {
+                    SystemSounds.Hand.Play();
+                    MessageBox.Show(ex.Message, Strings.TitleError, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+            };
+
+            FlatRectButton btnSave = new FlatRectButton();
+            btnSave.Text = Strings.BtnSave;
+            btnSave.Size = new Size(124, 32);
+            btnSave.Location = new Point(146, 10);
+            btnSave.BackColor = AppTheme.AccentBlue;
+            btnSave.ForeColor = Color.White;
+            btnSave.Font = new Font("Segoe UI", 9.5F, FontStyle.Bold);
+            btnSave.Click += delegate
+            {
+                try
+                {
+                    string savedPath = DebugStore.SaveHtmlToAppFolder(reportHtml, generatedAt);
+                    SystemSounds.Asterisk.Play();
+                    using (DebugSavedDialog dlg = new DebugSavedDialog(savedPath, this.Icon))
+                    {
+                        dlg.ShowDialog(this);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    SystemSounds.Hand.Play();
+                    MessageBox.Show(ex.Message, Strings.TitleError, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+            };
+
+            FlatRectButton btnClose = new FlatRectButton();
+            btnClose.Text = Strings.BtnClose;
+            btnClose.Size = new Size(100, 32);
+            btnClose.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            btnClose.Location = new Point(bottomPanel.Width - 114, 10);
+            btnClose.BackColor = AppTheme.SecondaryBtnBg;
+            btnClose.ForeColor = AppTheme.SecondaryBtnText;
+            btnClose.DrawBorder = true;
+            btnClose.Click += delegate { this.Close(); };
+
+            bottomPanel.Controls.Add(btnCopy);
+            bottomPanel.Controls.Add(btnSave);
+            bottomPanel.Controls.Add(btnClose);
+
+            this.Controls.Add(browser);
+            this.Controls.Add(bottomPanel);
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            AppTheme.ApplyTitleBarTheme(this);
+        }
+    }
+
+    internal class DebugSavedDialog : Form
+    {
+        public DebugSavedDialog(string savedFilePath, Icon parentIcon)
+        {
+            string folder = Path.GetDirectoryName(savedFilePath) ?? AppDomain.CurrentDomain.BaseDirectory;
+            string fileName = Path.GetFileName(savedFilePath);
+
+            this.Text = Strings.TitleDebugWindow;
+            this.ClientSize = new Size(460, 176);
+            this.FormBorderStyle = FormBorderStyle.FixedDialog;
+            this.MaximizeBox = false;
+            this.MinimizeBox = false;
+            this.StartPosition = FormStartPosition.CenterParent;
+            this.Font = new Font("Segoe UI", 9.5F, FontStyle.Regular);
+            this.BackColor = AppTheme.WindowBg;
+            this.ForeColor = AppTheme.TextPrimary;
+            if (parentIcon != null) this.Icon = parentIcon;
+
+            Label lblMsg = new Label();
+            lblMsg.Location = new Point(18, 16);
+            lblMsg.Size = new Size(424, 96);
+            lblMsg.ForeColor = AppTheme.TextPrimary;
+            lblMsg.Text = string.Format(Strings.MsgDebugSavedToFolderFormat, fileName, folder);
+            this.Controls.Add(lblMsg);
+
+            FlatRectButton btnOpenFolder = new FlatRectButton();
+            btnOpenFolder.Text = Strings.BtnOpenFolder;
+            btnOpenFolder.Size = new Size(156, 34);
+            btnOpenFolder.Location = new Point(18, 124);
+            btnOpenFolder.BackColor = AppTheme.AccentBlue;
+            btnOpenFolder.ForeColor = Color.White;
+            btnOpenFolder.Font = new Font("Segoe UI", 9.5F, FontStyle.Bold);
+            btnOpenFolder.Click += delegate
+            {
+                try
+                {
+                    Process.Start("explorer.exe", "/select,\"" + savedFilePath + "\"");
+                }
+                catch
+                {
+                    try { Process.Start("explorer.exe", "\"" + folder + "\""); } catch { }
+                }
+            };
+            this.Controls.Add(btnOpenFolder);
+
+            FlatRectButton btnOk = new FlatRectButton();
+            btnOk.Text = "OK";
+            btnOk.Size = new Size(96, 34);
+            btnOk.Location = new Point(346, 124);
+            btnOk.BackColor = AppTheme.SecondaryBtnBg;
+            btnOk.ForeColor = AppTheme.SecondaryBtnText;
+            btnOk.DrawBorder = true;
+            btnOk.Click += delegate { this.Close(); };
+            this.Controls.Add(btnOk);
+
+            this.AcceptButton = btnOk;
+            this.CancelButton = btnOk;
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            AppTheme.ApplyTitleBarTheme(this);
+        }
+    }
+
+    // ========================================================================
     // Embedded Bilingual Help Window (External Links Open in Default Browser/Mail)
     // ========================================================================
     internal class HelpForm : Form
@@ -4093,6 +5285,22 @@ namespace FlashDecompiler
             langToggleButton.DrawBorder = true;
             langToggleButton.Click += delegate { showRussian = !showRussian; UpdateContent(); };
 
+            FlatRectButton btnDebugInfo = new FlatRectButton();
+            btnDebugInfo.Text = Strings.BtnDebugInfo;
+            btnDebugInfo.Size = new Size(156, 32);
+            btnDebugInfo.Location = new Point(170, 10);
+            btnDebugInfo.BackColor = AppTheme.SecondaryBtnBg;
+            btnDebugInfo.ForeColor = AppTheme.SecondaryBtnText;
+            btnDebugInfo.DrawBorder = true;
+            btnDebugInfo.Click += delegate
+            {
+                using (DebugInfoForm dbgForm = new DebugInfoForm(this.Icon))
+                {
+                    dbgForm.ShowDialog(this);
+                }
+            };
+            bottomPanel.Controls.Add(btnDebugInfo);
+
             closeButton = new FlatRectButton();
             closeButton.Size = new Size(100, 32);
             closeButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
@@ -4118,7 +5326,7 @@ namespace FlashDecompiler
 
         private void UpdateContent()
         {
-            this.Text = showRussian ? "Помощь — Flash Decompiler v2.5" : "Help — Flash Decompiler v2.5";
+            this.Text = showRussian ? "Помощь — Flash Decompiler v3.0" : "Help — Flash Decompiler v3.0";
             langToggleButton.Text = showRussian ? "Switch to English" : "На русском";
             closeButton.Text = showRussian ? "Закрыть" : "Close";
             browser.DocumentText = Strings.BuildHelpHtml(showRussian, AppTheme.IsDark);
@@ -4224,14 +5432,16 @@ namespace FlashDecompiler
     // ========================================================================
     internal static class Strings
     {
-        public static string AppTitle { get { return Program.IsRussian ? "Flash Decompiler v2.5 — Конвертер и LAN-печать" : "Flash Decompiler v2.5 — Converter & LAN Print"; } }
+        public static string AppTitle { get { return Program.IsRussian ? "Flash Decompiler v3.0 — Конвертер и LAN-печать" : "Flash Decompiler v3.0 — Converter & LAN Print"; } }
         public static string MenuPrinters { get { return Program.IsRussian ? "&Принтеры" : "&Printers"; } }
         public static string MenuSettings { get { return Program.IsRussian ? "&Настройки" : "&Settings"; } }
         public static string MenuHelp { get { return Program.IsRussian ? "П&омощь (?)" : "&Help (?)"; } }
         public static string PromptAddPrinter { get { return Program.IsRussian ? "Добавьте принтер" : "Add a printer"; } }
         public static string BtnRefresh { get { return Program.IsRussian ? "Обновить" : "Refresh"; } }
-        public static string BtnConvert { get { return Program.IsRussian ? "Конвертировать (.gcode)" : "Convert (.gcode)"; } }
-        public static string BtnPrint { get { return Program.IsRussian ? "Печать" : "Print"; } }
+        public static string BtnConvert { get { return Program.IsRussian ? "Конвертировать" : "Convert"; } }
+        public static string BtnCamera { get { return Program.IsRussian ? "Камера" : "Camera"; } }
+        public static string BtnPreview { get { return Program.IsRussian ? "Просмотр" : "Preview"; } }
+        public static string BtnPrint { get { return Program.IsRussian ? "Печать  ▶" : "Print  ▶"; } }
         public static string BtnPause { get { return Program.IsRussian ? "Пауза" : "Pause"; } }
         public static string BtnResume { get { return Program.IsRussian ? "Продолжить" : "Resume"; } }
         public static string BtnStop { get { return Program.IsRussian ? "Стоп" : "Stop"; } }
@@ -4251,7 +5461,96 @@ namespace FlashDecompiler
         public static string TipRefresh { get { return Program.IsRussian ? "Принудительно обновить статус принтера сейчас" : "Force refresh printer status now"; } }
         public static string TipDropZone { get { return Program.IsRussian ? "Перетащите сюда файл .gcode, .3mf или .gx, либо нажмите для выбора" : "Drag and drop a .gcode, .3mf, or .gx file here, or click to browse"; } }
         public static string TipConvertBtn { get { return Program.IsRussian ? "Конвертировать .gcode файл для совместимости с FlashPrint 5" : "Convert .gcode file for FlashPrint 5 compatibility"; } }
+        public static string TipPreviewBtn { get { return Program.IsRussian ? "Открыть миниатюру 3D-модели (640x480)" : "Open 3D model thumbnail preview (640x480)"; } }
+        public static string TipCameraBtn { get { return Program.IsRussian ? "Открыть живой видеопоток с камеры принтера (640x480)" : "Open live camera stream from the printer (640x480)"; } }
+        public static string MsgCameraError { get { return Program.IsRussian ? "Не удалось открыть видеопоток" : "Failed to open camera stream"; } }
         public static string TipPrintBtn { get { return Program.IsRussian ? "Отправить выбранный файл на активный принтер по локальной сети" : "Upload and print the selected file over local LAN"; } }
+        public static string MsgNoThumbnail { get { return Program.IsRussian ? "Миниатюра модели недоступна для этого файла." : "Model thumbnail is not available for this file."; } }
+        public static string BtnDebugInfo { get { return Program.IsRussian ? "Отладка (Debug)" : "Debug Information"; } }
+        public static string TitleDebugWindow { get { return Program.IsRussian ? "Отладочная информация — Flash Decompiler" : "Debug Information — Flash Decompiler"; } }
+        public static string BtnCopy { get { return Program.IsRussian ? "Копировать" : "Copy"; } }
+        public static string BtnOpenFolder { get { return Program.IsRussian ? "Открыть папку" : "Open Folder"; } }
+        public static string MsgDebugCopied { get { return Program.IsRussian ? "Отладочная информация скопирована в буфер обмена." : "Debug information has been copied to the clipboard."; } }
+        public static string BtnCopyRawJson { get { return Program.IsRussian ? "Копировать RAW JSON" : "Copy RAW JSON"; } }
+        public static string MsgRawJsonCopiedFormat { get { return Program.IsRussian ? "RAW JSON для принтера «{0}» скопирован в буфер обмена." : "RAW JSON for printer \"{0}\" copied to clipboard."; } }
+        public static string DbgPrintersSectionTitle { get { return Program.IsRussian ? "Принтеры и последние полученные параметры" : "Printers & Last Received Parameters"; } }
+        public static string DbgColParameter { get { return Program.IsRussian ? "Параметр" : "Parameter"; } }
+        public static string DbgColValue { get { return Program.IsRussian ? "Значение" : "Value"; } }
+        public static string MsgDebugSavedToFolderFormat { get { return Program.IsRussian ? "Отчёт успешно сохранён.\n\nФайл: {0}\nПапка: {1}" : "Debug report saved successfully.\n\nFile: {0}\nFolder: {1}"; } }
+
+        public static string BtnTestingPrinter { get { return Program.IsRussian ? "Проверка..." : "Testing..."; } }
+        public static string TitlePrinterTestOk { get { return Program.IsRussian ? "Принтер подключён" : "Printer Connected"; } }
+        public static string TitlePrinterTestError { get { return Program.IsRussian ? "Ошибка подключения к принтеру" : "Printer Connection Error"; } }
+
+        public static string FormatPrinterTestSuccess(string detectedName, double? nozzle, double? bed)
+        {
+            string namePart = string.IsNullOrEmpty(detectedName) ? "FlashForge" : detectedName;
+            string tempsPart = (nozzle.HasValue && bed.HasValue)
+                ? string.Format("{0:0}° / {1:0}°", nozzle.Value, bed.Value)
+                : "—";
+            if (Program.IsRussian)
+            {
+                return string.Format(
+                    "Настройки сохранены. Связь с принтером «{0}» успешно установлена, данные получены (сопло/стол: {1}).",
+                    namePart, tempsPart);
+            }
+            return string.Format(
+                "Settings saved. Connected to printer \"{0}\" successfully, telemetry received (nozzle/bed: {1}).",
+                namePart, tempsPart);
+        }
+
+        public static string FormatPrinterAuthError(int errorCode, string rawMsg)
+        {
+            string detail = string.IsNullOrEmpty(rawMsg) ? "—" : rawMsg;
+            if (Program.IsRussian)
+            {
+                return string.Format(
+                    "Принтер отклонил запрос (код ошибки: {0}).\nОтвет принтера: {1}\n\nНаиболее вероятная причина — неверный Check Code (проверочный код) или Serial Number (SN). Проверьте эти значения на экране принтера в меню «Настройки -> Сеть» и сохраните снова.",
+                    errorCode, detail);
+            }
+            return string.Format(
+                "The printer rejected the request (error code: {0}).\nPrinter response: {1}\n\nMost likely cause: incorrect Check Code or Serial Number (SN). Please verify these values on the printer touchscreen under Settings -> Network and save again.",
+                errorCode, detail);
+        }
+
+        public static string FormatPrinterHttpError(int httpCode)
+        {
+            if (Program.IsRussian)
+            {
+                return string.Format(
+                    "Принтер ответил с ошибкой HTTP {0}.\n\nПроверьте, включён ли режим локальной сети (LAN Only) на принтере, а также корректность Serial Number и Check Code.",
+                    httpCode);
+            }
+            return string.Format(
+                "The printer returned HTTP error {0}.\n\nPlease check that LAN Only mode is enabled on the printer and verify your Serial Number and Check Code.",
+                httpCode);
+        }
+
+        public static string FormatPrinterParseError(int httpCode, string err)
+        {
+            if (Program.IsRussian)
+            {
+                return string.Format(
+                    "Получен некорректный ответ от принтера (HTTP {0}): {1}",
+                    httpCode, err);
+            }
+            return string.Format(
+                "Received an invalid response from the printer (HTTP {0}): {1}",
+                httpCode, err);
+        }
+
+        public static string FormatPrinterOfflineError(string ip)
+        {
+            if (Program.IsRussian)
+            {
+                return string.Format(
+                    "Настройки сохранены, но принтер по адресу {0} сейчас не отвечает.\n\nУбедитесь, что принтер включён, подключён к той же локальной сети Wi-Fi/Ethernet, а IP-адрес указан верно.",
+                    ip);
+            }
+            return string.Format(
+                "Settings saved, but the printer at {0} did not respond.\n\nMake sure the printer is powered on, connected to the same local Wi-Fi/Ethernet network, and the IP address is correct.",
+                ip);
+        }
         public static string TipPrintNow { get { return Program.IsRussian ? "Автоматически запустить печать сразу после загрузки файла" : "Start printing automatically right after upload"; } }
         public static string TipUploadProgress { get { return Program.IsRussian ? "Индикатор прогресса отправки файла на принтер" : "File upload progress bar"; } }
         public static string TipCardStatus { get { return Program.IsRussian ? "Текущий статус принтера, имя файла, прогресс и вес модели" : "Current printer status, file name, progress, and model weight"; } }
@@ -4426,7 +5725,7 @@ namespace FlashDecompiler
             if (russian)
             {
                 return "<!DOCTYPE html><html><head><meta charset='utf-8'><style>" + css + "</style></head><body>" +
-                    "<h1>Flash Decompiler v2.5 — Справка</h1>" +
+                    "<h1>Flash Decompiler v3.0 — Справка</h1>" +
                     "<p>Утилита объединяет две задачи для владельцев 3D-принтеров <b>FlashForge</b> (Adventurer 5M, 5M Pro, AD5X, Guider 3 и др.): конвертацию файлов <code>.gcode</code> под <b>FlashPrint 5</b> и прямое управление принтером по локальной сети без облачных сервисов.</p>" +
                     "<p>Тему оформления (Системная, Тёмная или Светлая) и проверку обновлений через GitHub можно настроить в меню <b>Настройки</b>. Доступны горячие клавиши меню: <code>Alt+L</code> (Language), <code>Alt+П</code> (Принтеры), <code>Alt+Н</code> (Настройки), <code>Alt+О</code> (Помощь).</p>" +
 
@@ -4468,7 +5767,7 @@ namespace FlashDecompiler
             else
             {
                 return "<!DOCTYPE html><html><head><meta charset='utf-8'><style>" + css + "</style></head><body>" +
-                    "<h1>Flash Decompiler v2.5 — Help</h1>" +
+                    "<h1>Flash Decompiler v3.0 — Help</h1>" +
                     "<p>This standalone utility combines two tools for <b>FlashForge</b> 3D printers (Adventurer 5M, 5M Pro, AD5X, Guider 3, etc.): converting <code>.gcode</code> files for <b>FlashPrint 5</b> and local LAN monitoring/printing without cloud services.</p>" +
                     "<p>You can choose the appearance theme (System, Dark, or Light) and configure GitHub update checks in <b>Settings</b>. Keyboard menu shortcuts: <code>Alt+L</code> (Language), <code>Alt+P</code> (Printers), <code>Alt+S</code> (Settings), <code>Alt+H</code> (Help).</p>" +
 
